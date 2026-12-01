@@ -13,7 +13,8 @@ mod update_journalist;
 mod update_system_status;
 
 pub use backups::{
-    backup_complete_restore, backup_initiate_restore, backup_initiate_restore_finalize,
+    ask_admin_to_confirm, backup_complete_restore, backup_initiate_restore,
+    backup_initiate_restore_finalize,
 };
 pub use ceremony::{
     api_has_anchor_org_pk, public_key_forms_bundle, read_bundle_from_disk, run_key_ceremony,

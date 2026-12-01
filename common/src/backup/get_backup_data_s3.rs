@@ -11,15 +11,27 @@ use crate::{
     },
 };
 use anyhow::{anyhow, Context};
+use chrono::{DateTime, Utc};
 use itertools::Itertools;
+use serde::{Deserialize, Serialize};
+
+/// Details that S3 reports about a backup object. These are NOT covered by the journalist's
+/// signature and can be influenced by anyone with control over the bucket, so they must only be
+/// used as informational hints and never as a security anchor.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct UntrustedS3BackupInfo {
+    pub key: String,
+    pub last_modified: Option<DateTime<Utc>>,
+}
 
 /// This function gets the latest journalist backup (by insert order) from s3
-/// for the supplied journalist identity.
-pub async fn get_latest_journalist_backup_from_s3(
+/// for the supplied journalist identity, and returns it along with the (untrusted)
+/// information that S3 reports about the selected object.
+pub async fn get_latest_journalist_backup_with_s3_info_from_s3(
     s3_client: &S3Client,
     stage: &Stage,
     journalist_id: &JournalistIdentity,
-) -> anyhow::Result<BackupDataWithSignature> {
+) -> anyhow::Result<(BackupDataWithSignature, UntrustedS3BackupInfo)> {
     let bucket_name = get_backup_bucket_name(stage);
     let journalist_backups = s3_client
         .list_objects(&bucket_name, &journalist_id.to_string())
@@ -30,17 +42,20 @@ pub async fn get_latest_journalist_backup_from_s3(
     }
 
     // Find the latest backup by last modified date
-    let file_name = journalist_backups
+    let latest = journalist_backups
         .iter()
         .filter_map(|it| match (it.last_modified(), it.key()) {
             (Some(modified), Some(key)) => Some((modified, key)),
             _ => None,
         })
         .sorted_by(|a, b| a.0.cmp(b.0))
-        .map(|(_, key)| key)
         .next_back();
 
-    if let Some(file_name) = file_name {
+    if let Some((last_modified, file_name)) = latest {
+        let s3_info = UntrustedS3BackupInfo {
+            key: file_name.to_string(),
+            last_modified: DateTime::from_timestamp(last_modified.secs(), 0),
+        };
         let backup_file_output = s3_client.get_object(&bucket_name, file_name).await?;
 
         // Extract metadata from the S3 object to reconstruct BackupDataWithSignature.
@@ -70,7 +85,7 @@ pub async fn get_latest_journalist_backup_from_s3(
         let retrieved_signed_backup_data =
             BackupDataWithSignature::new(backup_data_bytes, backup_data_signature, signed_with)?;
 
-        Ok(retrieved_signed_backup_data)
+        Ok((retrieved_signed_backup_data, s3_info))
     } else {
         Err(anyhow!("Failed to get filename from s3"))
     }

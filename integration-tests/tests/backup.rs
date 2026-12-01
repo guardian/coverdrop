@@ -1,5 +1,5 @@
 use common::api::models::journalist_id::JournalistIdentity;
-use common::backup::get_backup_data_s3::get_latest_journalist_backup_from_s3;
+use common::backup::get_backup_data_s3::get_latest_journalist_backup_with_s3_info_from_s3;
 use common::clap::Stage;
 use common::clap::Stage::Development;
 use common::crypto::keys::serde::StorableKeyMaterial;
@@ -27,6 +27,7 @@ use integration_tests::{
     stack::{CoverDropStack, StackProfile},
 };
 use journalist_vault::JournalistVault;
+use std::io::Cursor;
 use std::time::Duration;
 use std::{fs, slice};
 
@@ -187,10 +188,13 @@ async fn backup_scenario() {
     // Retrieve the backup data from S3
     let s3_client = stack.s3_client();
 
-    let retrieved_signed_backup_data =
-        get_latest_journalist_backup_from_s3(s3_client, &Development, &journalist_identity)
-            .await
-            .expect("Failed to get backups from s3");
+    let (retrieved_signed_backup_data, _) = get_latest_journalist_backup_with_s3_info_from_s3(
+        s3_client,
+        &Development,
+        &journalist_identity,
+    )
+    .await
+    .expect("Failed to get backups from s3");
 
     assert_eq!(
         verified_backup_data.to_unverified().unwrap(),
@@ -276,6 +280,7 @@ async fn backup_scenario() {
         stack.keys_path().to_path_buf(),
         &backup_recovery_dir,
         stack.now(),
+        Cursor::new("yes\n"),
     )
     .await
     .expect("Admin CLI initiate restore finalize");
@@ -379,6 +384,7 @@ async fn backup_scenario() {
         stack.keys_path().to_path_buf(),
         &backup_recovery_dir,
         stack.now(),
+        Cursor::new("yes\n"),
     )
     .await;
     assert!(

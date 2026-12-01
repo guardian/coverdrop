@@ -46,6 +46,18 @@ To recover a backup, the admin team and the recovery contacts need to cooperate 
 
 ![Diagram showing the recovery process](./assets/backup_2.png)
 
+### Protection against stale backups (rollback)
+
+The backup is signed by the journalist's identity key, which proves its authenticity but not its freshness.
+An attacker who controls the cloud storage could replay an older, validly-signed backup so that the admin restores an outdated vault.
+
+To mitigate this, the offline `backup-initiate-restore-finalize` step (step 3 above) verifies the signature and then shows the admin:
+
+- the signed `created_at` time of the backup and its age (this is verified), and
+- the S3 object key, `last modified` time, and its difference to the signed time (this is *unverified* and only catches naive re-uploads of old backups).
+
+The admin must type `yes` to confirm that the creation time looks right before any shares or recovery files are written.
+
 ## Backup Public Key Family
 
 This is the shape of the response for backup keys for the `public-keys` endpoint:

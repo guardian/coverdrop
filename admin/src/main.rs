@@ -17,8 +17,8 @@ use admin::upload_keys_to_api;
 use admin::AssumeYes;
 use admin::CeremonyType;
 use admin::{
-    backup_complete_restore, backup_initiate_restore, backup_initiate_restore_finalize,
-    delete_journalist_form,
+    ask_admin_to_confirm, backup_complete_restore, backup_initiate_restore,
+    backup_initiate_restore_finalize, delete_journalist_form,
 };
 use admin::{
     generate_covernode_identity_key_pair, generate_covernode_messaging_key_pair,
@@ -474,6 +474,16 @@ async fn main() -> anyhow::Result<()> {
             stage,
             journalist_id,
         } => {
+            ask_admin_to_confirm(
+                &format!(
+                    "You are restoring a journalist vault backup on behalf of {journalist_id}. \n
+It's essential that you verify the journalist's identity out of band (in person or over a video call) \
+to ensure that no one is impersonating them. \n
+Have you verified the identity of journalist '{journalist_id}' out of band?"
+                ),
+                std::io::stdin().lock(),
+            )?;
+
             let s3_client = S3Client::new(aws_config, s3_url).await;
             let response_bundle_file =
                 backup_initiate_restore(api_url, &s3_client, &stage, &output_dir, &journalist_id)
@@ -510,6 +520,7 @@ async fn main() -> anyhow::Result<()> {
                     keys_dir,
                     &output_dir,
                     now(),
+                    std::io::stdin().lock(),
                 )
                 .await?;
 
@@ -522,6 +533,13 @@ async fn main() -> anyhow::Result<()> {
             for (i, share_file) in encrypted_share_files.iter().enumerate() {
                 println!("   Share {}: {}", i + 1, share_file.display());
             }
+
+            ask_admin_to_confirm(
+"Before sending any share, it's important that you verify the identity of each recovery contact named in the share files above \
+out of band (in person or on a video call) to avoid impersonation. \n
+Have you verified the identity of each recovery contact out of band?",
+                std::io::stdin().lock(),
+            )?;
 
             print_next_steps(&[
                 "Distribute the encrypted shares to the trusted recovery contacts. \

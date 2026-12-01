@@ -207,6 +207,9 @@ pub type EncryptedSecretShareWithRecipient = (JournalistIdentity, EncryptedSecre
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct BackupRestorationInProgress {
     pub journalist_identity: JournalistIdentity,
+    /// The creation time from the signed backup data. It is authenticated, but cannot on its own
+    /// prove that this is the latest backup, so the admin must confirm it looks right.
+    pub backup_created_at: DateTime<Utc>,
     #[serde(with = "BackupEncryptedPaddedVault")]
     backup_encrypted_padded_vault: BackupEncryptedPaddedVault,
     pub encrypted_shares: Vec<EncryptedSecretShareWithRecipient>,
@@ -261,6 +264,7 @@ pub fn coverup_initiate_restore_step(
 
     let backup_state = BackupRestorationInProgress {
         journalist_identity: backup_data.journalist_identity,
+        backup_created_at: backup_data.created_at,
         backup_encrypted_padded_vault: backup_data.backup_encrypted_padded_vault,
         encrypted_shares: unwrapped_encrypted_shares,
     };
