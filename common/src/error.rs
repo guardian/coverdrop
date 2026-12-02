@@ -83,4 +83,6 @@ pub enum Error {
     SecretSharingShareSizeMismatch(usize, usize),
     #[error("Decrypted data is not a labelled backup secret share")]
     SecretShareLabelInvalid,
+    #[error("Decrypted data is not a valid recipient-tagged backup share")]
+    EncryptedShareForRecipientInvalid,
 }

@@ -1,4 +1,4 @@
-use crate::api::models::journalist_id::JournalistIdentity;
+use crate::api::models::journalist_id::{JournalistIdentity, MAX_JOURNALIST_IDENTITY_LEN};
 use crate::crypto::keys::signing::traits::PublicSigningKey;
 use crate::crypto::keys::signing::{SignedPublicSigningKey, SignedSigningKeyPair};
 use crate::crypto::keys::untrusted::signing::UntrustedSignedPublicSigningKey;
@@ -209,11 +209,116 @@ impl WrappedSecretShare {
     }
 }
 
-/// An encrypted secret share and the identity of the journalist it is encrypted for.
-pub type EncryptedSecretShareWithRecipient = (JournalistIdentity, EncryptedSecretShare);
+/// A share encrypted for a recovery contact, together with the identity of that recovery contact.
+/// See [`SerializedEncryptedShareForRecipient`] for the encoding that is wrapped under the backup
+/// admin encryption key.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct EncryptedShareForRecipient {
+    recipient: JournalistIdentity,
+    encrypted_share: EncryptedSecretShare,
+}
 
-/// An encrypted secret share additionally encrypted under the backup admin encryption key.
-pub type BackupEncryptedSecretShare = AnonymousBox<EncryptedSecretShare>;
+impl EncryptedShareForRecipient {
+    pub fn new(recipient: JournalistIdentity, encrypted_share: EncryptedSecretShare) -> Self {
+        Self {
+            recipient,
+            encrypted_share,
+        }
+    }
+
+    pub fn recipient(&self) -> &JournalistIdentity {
+        &self.recipient
+    }
+
+    pub fn encrypted_share(&self) -> &EncryptedSecretShare {
+        &self.encrypted_share
+    }
+
+    pub fn serialize(&self) -> SerializedEncryptedShareForRecipient {
+        let id_bytes = self.recipient.as_ref().as_bytes();
+        let share_bytes = self.encrypted_share.as_bytes();
+        let mut bytes = Vec::with_capacity(HEADER_LEN + share_bytes.len());
+        // `JournalistIdentity::new` guarantees the length is at most MAX_JOURNALIST_IDENTITY_LEN
+        bytes.push(id_bytes.len() as u8);
+        bytes.extend_from_slice(id_bytes);
+        bytes.resize(HEADER_LEN, 0);
+        bytes.extend_from_slice(share_bytes);
+        SerializedEncryptedShareForRecipient { bytes }
+    }
+}
+
+/// Length of the fixed size header of a [`SerializedEncryptedShareForRecipient`]: the identity
+/// length followed by the identity padded to [`MAX_JOURNALIST_IDENTITY_LEN`] bytes.
+const HEADER_LEN: usize = 1 + MAX_JOURNALIST_IDENTITY_LEN;
+
+/// The plaintext of a share wrapped under the backup admin encryption key: the identity of the
+/// recovery contact and the share encrypted for them.
+///
+/// The encoding is:
+/// ```text
+///     id_len (1 byte) ||
+///     identity ||
+///     zero padding up to MAX_JOURNALIST_IDENTITY_LEN bytes ||
+///     encrypted share
+/// ```
+/// The identity field has a fixed size so that the ciphertext length does not reveal anything about the recovery contact.
+/// Sealed boxes do not authenticate any associated data, so the identity has to live inside the plaintext.
+#[derive(Clone, Eq, PartialEq)]
+pub struct SerializedEncryptedShareForRecipient {
+    bytes: Vec<u8>,
+}
+
+impl SerializedEncryptedShareForRecipient {
+    pub fn to_encrypted_share_for_recipient(&self) -> Result<EncryptedShareForRecipient, Error> {
+        let bytes = &self.bytes;
+        if bytes.len() <= HEADER_LEN {
+            return Err(Error::EncryptedShareForRecipientInvalid);
+        }
+
+        let id_len = usize::from(bytes[0]);
+        if id_len == 0 || id_len > MAX_JOURNALIST_IDENTITY_LEN {
+            return Err(Error::EncryptedShareForRecipientInvalid);
+        }
+
+        let (id_bytes, padding) = bytes[1..HEADER_LEN].split_at(id_len);
+        if padding.iter().any(|b| *b != 0) {
+            return Err(Error::EncryptedShareForRecipientInvalid);
+        }
+
+        let id =
+            std::str::from_utf8(id_bytes).map_err(|_| Error::EncryptedShareForRecipientInvalid)?;
+        let recipient =
+            JournalistIdentity::new(id).map_err(|_| Error::EncryptedShareForRecipientInvalid)?;
+        let encrypted_share = AnonymousBox::from_vec_unchecked(bytes[HEADER_LEN..].to_vec());
+
+        Ok(EncryptedShareForRecipient::new(recipient, encrypted_share))
+    }
+}
+
+impl Encryptable for SerializedEncryptedShareForRecipient {
+    fn as_unencrypted_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    fn from_unencrypted_bytes(bytes: Vec<u8>) -> Result<Self, Error> {
+        let serialized = Self { bytes };
+        // Reject malformed input when decrypting, rather than when the content is first used
+        serialized.to_encrypted_share_for_recipient()?;
+        Ok(serialized)
+    }
+}
+
+impl Debug for SerializedEncryptedShareForRecipient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SerializedEncryptedShareForRecipient")
+            .field("len", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// An encrypted secret share additionally encrypted under the backup admin encryption key,
+/// together with the identity of the recovery contact it is encrypted for.
+pub type BackupEncryptedSecretShare = AnonymousBox<SerializedEncryptedShareForRecipient>;
 
 impl BackupEncryptedSecretShare {
     pub fn from_base64_string(s: &str) -> anyhow::Result<Self> {
@@ -223,9 +328,7 @@ impl BackupEncryptedSecretShare {
                 s
             )
         })?;
-        Ok(AnonymousBox::<EncryptedSecretShare>::from_vec_unchecked(
-            bytes,
-        ))
+        Ok(AnonymousBox::<SerializedEncryptedShareForRecipient>::from_vec_unchecked(bytes))
     }
 
     pub fn to_base64_string(&self) -> String {
@@ -233,19 +336,17 @@ impl BackupEncryptedSecretShare {
     }
 }
 
-/// A backup encrypted secret share along with the identity of the journalist the inner encrypted
-/// secret share is encrypted for.
-pub type BackupEncryptedSecretShareWithRecipient = (JournalistIdentity, BackupEncryptedSecretShare);
-
 /// The data structure that is backed up by a journalist and can be used to recover their vault.
 #[derive(Serialize, Deserialize, Clone, Eq, PartialEq, Debug)]
 pub struct BackupData {
     pub journalist_identity: JournalistIdentity,
     #[serde(with = "BackupEncryptedPaddedVault")]
     pub backup_encrypted_padded_vault: BackupEncryptedPaddedVault,
-    pub wrapped_encrypted_shares: Vec<BackupEncryptedSecretShareWithRecipient>,
+    /// One entry per recovery contact. The identity of the recovery contact is only available
+    /// after decrypting the entry with the backup admin key, so the number of recovery contacts
+    /// is all that can be learned from this list without that key.
+    pub wrapped_encrypted_shares: Vec<BackupEncryptedSecretShare>,
     pub created_at: DateTime<Utc>,
-    pub recovery_contacts: Vec<JournalistIdentity>,
 }
 
 impl BackupData {
@@ -452,6 +553,81 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_share_for_recipient_round_trip() -> Result<(), Error> {
+        let encrypted_share = EncryptedSecretShare::from_vec_unchecked(vec![1, 2, 3, 4, 5]);
+
+        let max_len_id = "a".repeat(MAX_JOURNALIST_IDENTITY_LEN);
+        for id in ["a", "journalist_456", max_len_id.as_str()] {
+            let identity = JournalistIdentity::new(id)?;
+            let original =
+                EncryptedShareForRecipient::new(identity.clone(), encrypted_share.clone());
+
+            let decoded = SerializedEncryptedShareForRecipient::from_unencrypted_bytes(
+                original.serialize().as_unencrypted_bytes().to_vec(),
+            )?
+            .to_encrypted_share_for_recipient()?;
+            assert_eq!(decoded.recipient(), &identity);
+            assert_eq!(decoded.encrypted_share(), &encrypted_share);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn encrypted_share_for_recipient_has_fixed_length_prefix_for_any_identity() -> Result<(), Error>
+    {
+        let encrypted_share = EncryptedSecretShare::from_vec_unchecked(vec![9; 40]);
+        let short =
+            EncryptedShareForRecipient::new(JournalistIdentity::new("a")?, encrypted_share.clone());
+        let long = EncryptedShareForRecipient::new(
+            JournalistIdentity::new(&"b".repeat(MAX_JOURNALIST_IDENTITY_LEN))?,
+            encrypted_share,
+        );
+        assert_eq!(
+            short.serialize().as_unencrypted_bytes().len(),
+            long.serialize().as_unencrypted_bytes().len()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn encrypted_share_for_recipient_rejects_malformed_input() -> Result<(), Error> {
+        type Serialized = SerializedEncryptedShareForRecipient;
+
+        let header_len = 1 + MAX_JOURNALIST_IDENTITY_LEN;
+        let identity = JournalistIdentity::new("journalist_456")?;
+        let valid = EncryptedShareForRecipient::new(
+            identity,
+            EncryptedSecretShare::from_vec_unchecked(vec![1, 2, 3]),
+        );
+        let valid_bytes = valid.serialize().as_unencrypted_bytes().to_vec();
+
+        // Empty, header only (no share) and arbitrary payloads
+        assert!(Serialized::from_unencrypted_bytes(vec![]).is_err());
+        assert!(Serialized::from_unencrypted_bytes(valid_bytes[..header_len].to_vec()).is_err());
+        assert!(Serialized::from_unencrypted_bytes(b"hello".to_vec()).is_err());
+
+        // Zero length and too long identity lengths
+        let mut bytes = valid_bytes.clone();
+        bytes[0] = 0;
+        assert!(Serialized::from_unencrypted_bytes(bytes).is_err());
+        let mut bytes = valid_bytes.clone();
+        bytes[0] = (MAX_JOURNALIST_IDENTITY_LEN + 1) as u8;
+        assert!(Serialized::from_unencrypted_bytes(bytes).is_err());
+
+        // Non-zero padding
+        let mut bytes = valid_bytes.clone();
+        bytes[header_len - 1] = 1;
+        assert!(Serialized::from_unencrypted_bytes(bytes).is_err());
+
+        // Identity that is not a valid journalist identity (contains a '/')
+        let mut bytes = valid_bytes;
+        bytes[1] = b'/';
+        assert!(Serialized::from_unencrypted_bytes(bytes).is_err());
+
+        Ok(())
+    }
+
+    #[test]
     fn signed_backup_data_round_trip() -> anyhow::Result<()> {
         let now = now();
         let backup_data = _create_sample_backup_data()?;
@@ -502,8 +678,6 @@ mod tests {
 
     fn _create_sample_backup_data() -> Result<BackupData, Error> {
         let journalist_identity = JournalistIdentity::new("journalist_123")?;
-        let recovery_journalist_identity = JournalistIdentity::new("journalist_456")?;
-        let recovery_journalist_identity_2 = JournalistIdentity::new("journalist_789")?;
         let mut rng = rand::thread_rng();
         let mut vault_data = vec![0u8; 500 * 1024]; // 500 KiB of data
         rng.fill_bytes(&mut vault_data);
@@ -517,15 +691,8 @@ mod tests {
         let backup_data = BackupData {
             journalist_identity,
             backup_encrypted_padded_vault,
-            wrapped_encrypted_shares: vec![
-                (
-                    recovery_journalist_identity.clone(),
-                    backup_encrypted_share_1,
-                ),
-                (recovery_journalist_identity_2, backup_encrypted_share_2),
-            ],
+            wrapped_encrypted_shares: vec![backup_encrypted_share_1, backup_encrypted_share_2],
             created_at: now(),
-            recovery_contacts: vec![recovery_journalist_identity],
         };
         Ok(backup_data)
     }

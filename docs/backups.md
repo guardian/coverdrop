@@ -11,7 +11,7 @@ The threat model we consider is as follows:
 
 - Device loss or failure: The journalist's device may be lost, stolen, or fail, making local backups inaccessible.
 - Passphrase compromise: The journalist's vault passphrase may be compromised at a later date.
-- Cloud provider compromise: The cloud backup provider may be compromised and might collude with an attacker who has access to the journalist's passphrase.
+- Cloud provider compromise: The cloud backup provider may be compromised and might collude with an attacker who has access to the journalist's passphrase. The provider can see how many recovery contacts a backup has, but not who they are.
 
 We have the following security goals:
 
@@ -29,8 +29,8 @@ We describe the backup procedures with reference to the diagram below and the ty
 2. The journalist client generates an ephemeral secret key `sk` and uses this key to encrypt the `SteppingPaddedByteVector` using an authenticated symmetric encryption scheme. The resulting ciphertext is referred to as the "backup encrypted padded vault".
 3. The secret key `sk` is then split into `n` shares using Shamir's secret sharing scheme with a threshold of `k` shares required for reconstruction. Each share is referred to as a `SecretSharingShare`. We might choose k=1 for a trivial secret sharing scheme.
 4. Each share is prefixed with the label `journalist-vault-backup-secret-share` and then encrypted for the chosen recovery contacts under their latest messaging public key. The resulting ciphertexts are referred to as `EncryptedSecretShare`.
-5. Each `EncryptedSecretShare` is encrypted once more under the backup public key (referred to as a backup "messaging key" in the hierarchy), resulting in a double-encrypted secret share. See: `BackupEncryptedSecretShare`.
-6. The journalist client then uploads the "backup encrypted padded vault" along with the double-encrypted secret shares to S3.
+5. Each `EncryptedSecretShare` is combined with the identity of its recovery contact (`EncryptedShareForRecipient`, serialized as `SerializedEncryptedShareForRecipient`: identity length, identity padded to a fixed 128 bytes, then the share) and encrypted once more under the backup public key (referred to as a backup "messaging key" in the hierarchy), resulting in a double-encrypted secret share. See: `BackupEncryptedSecretShare`. The identity lives inside the encrypted payload and the fixed size hides its length.
+6. The journalist client then uploads the "backup encrypted padded vault" along with the double-encrypted secret shares to S3. The backup does not contain the recovery contact identities in plaintext, so the server learns the number of recovery contacts `n` (the number of shares) but not who they are.
 
 ![Diagram showing the backup process](./assets/backup_1.png)
 
@@ -38,7 +38,7 @@ To recover a backup, the admin team and the recovery contacts need to cooperate 
 
 1. The journalist contacts the CoverDrop admin team to initiate a recovery process. The admin team verifies the journalist's identity and authorizes the recovery process.
 2. The admin team retrieves the "backup encrypted padded vault" and the double-encrypted secret shares from the S3 backup store.
-3. The admin team decrypts each double-encrypted secret share using the backup private key to obtain the `EncryptedSecretShare`s. This is done on a dedicated offline machine to protect the sensitive backup private key.
+3. The admin team decrypts each double-encrypted secret share using the backup private key to obtain the recovery contact identity and the `EncryptedSecretShare` for each share. This is done on a dedicated offline machine to protect the sensitive backup private key.
 4. The encrypted secret shares are output as Base64 strings and securely transmitted to the recovery contacts, e.g., using an ephemeral Signal chat.
 5. The recovery contacts recover their respective `EncryptedSecretShare` using trial decryption with their messaging private keys. If a key opens the ciphertext but the plaintext does not carry the share label, Sentinel aborts. The resulting `SecretSharingShare` is then re-labelled (`journalist-vault-backup-secret-share-returned`), re-encrypted under the admin team's messaging public key and sent back to the admin team.
 6. The admin team collects at least `k` re-encrypted `SecretSharingShare`s from the recovery contacts and decrypts them using their messaging private key, checking the returned-share label.

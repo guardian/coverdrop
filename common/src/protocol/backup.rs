@@ -16,7 +16,7 @@ use crate::padded_byte_vector::SteppingPaddedByteVector;
 pub use crate::protocol::backup_data::WrappedSecretShare;
 use crate::protocol::backup_data::{
     BackupData, BackupDataWithSignature, BackupEncryptedPaddedVault, BackupEncryptedSecretShare,
-    BackupEncryptedSecretShareWithRecipient, ContactShare, EncryptedSecretShare, ReturnedShare,
+    ContactShare, EncryptedSecretShare, EncryptedShareForRecipient, ReturnedShare,
     VerifiedBackupData,
 };
 use crate::protocol::roles::{JournalistId, JournalistMessaging};
@@ -114,20 +114,20 @@ pub fn sentinel_create_backup(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    // Encrypt each share under the backup admin encryption key and zip with recipient identity
-    let wrapped_encrypted_shares: Vec<BackupEncryptedSecretShareWithRecipient> = encrypted_shares
+    // Encrypt each share under the backup admin encryption key together with the identity of the
+    // recovery contact. The identity is inside the encrypted payload so untrusted cloud storage learns
+    // how many recovery contacts there are, but not who they are.
+    let wrapped_encrypted_shares: Vec<BackupEncryptedSecretShare> = encrypted_shares
         .into_iter()
-        .zip(recovery_contacts.clone())
+        .zip(recovery_contacts)
         .map(|(encrypted_share, contact)| {
             let key = backup_admin_encryption_key
                 .clone()
                 .to_public_encryption_key();
-            let wrapped = AnonymousBox::encrypt(&key, encrypted_share)
-                .context("Failed to wrap encrypted share")?;
-            Ok::<BackupEncryptedSecretShareWithRecipient, anyhow::Error>((
-                contact.identity.clone(),
-                wrapped,
-            ))
+            let encrypted_share_for_recipient =
+                EncryptedShareForRecipient::new(contact.identity, encrypted_share);
+            AnonymousBox::encrypt(&key, encrypted_share_for_recipient.serialize())
+                .context("Failed to wrap encrypted share")
         })
         .collect::<Result<Vec<_>, _>>()?;
 
@@ -137,7 +137,6 @@ pub fn sentinel_create_backup(
         backup_encrypted_padded_vault,
         wrapped_encrypted_shares,
         created_at: now,
-        recovery_contacts: recovery_contacts.into_iter().map(|c| c.identity).collect(),
     };
     let backup_data_with_signature = backup_data
         .to_backup_data_with_signature(&journalist_identity_key)
@@ -246,18 +245,33 @@ pub fn coverup_initiate_restore_step(
         ));
     }
 
-    // Remove the outer layer of encryption from the shares, preserving recipient identities
-    let unwrapped_encrypted_shares: Vec<EncryptedSecretShareWithRecipient> = backup_data
-        .wrapped_encrypted_shares
-        .iter()
-        .filter_map(|(recipient, wrapped_share)| {
-            try_decrypt_wrapped_encrypted_share(
-                wrapped_share.clone(),
-                backup_admin_encryption_key_pairs,
-            )
-            .map(|unwrapped| (recipient.clone(), unwrapped))
-        })
-        .collect();
+    // Remove the outer layer of encryption from the shares, which also reveals the recipient
+    // identities. Entries that none of the admin keys can open are skipped, but an entry that
+    // opens and is malformed is an error.
+    let mut unwrapped_encrypted_shares: Vec<EncryptedSecretShareWithRecipient> = Vec::new();
+    let total_wrapped_shares = backup_data.wrapped_encrypted_shares.len();
+    for (index, wrapped_share) in backup_data.wrapped_encrypted_shares.iter().enumerate() {
+        let share_number = index + 1;
+        let decrypted =
+            try_decrypt_wrapped_encrypted_share(wrapped_share, backup_admin_encryption_key_pairs)
+                .with_context(|| {
+                format!("Malformed wrapped share {share_number} of {total_wrapped_shares}")
+            })?;
+
+        match decrypted {
+            Some(encrypted_share_for_recipient) => {
+                unwrapped_encrypted_shares.push((
+                    encrypted_share_for_recipient.recipient().clone(),
+                    encrypted_share_for_recipient.encrypted_share().clone(),
+                ));
+            }
+            None => tracing::warn!(
+                "Skipping wrapped share {} of {}: none of the backup admin keys could decrypt it",
+                share_number,
+                total_wrapped_shares
+            ),
+        }
+    }
 
     if unwrapped_encrypted_shares.is_empty() {
         return Err(anyhow::anyhow!(
@@ -274,17 +288,22 @@ pub fn coverup_initiate_restore_step(
     Ok(backup_state)
 }
 
+/// Tries to open a wrapped share with each of the provided keys. Returns `Ok(None)` if none of
+/// the keys can open it and an error if a key opens it but the content is not a valid
+/// recipient-tagged share.
 fn try_decrypt_wrapped_encrypted_share(
-    wrapped_encrypted_shares: BackupEncryptedSecretShare,
+    wrapped_encrypted_share: &BackupEncryptedSecretShare,
     backup_msg_key_pairs: &[SignedEncryptionKeyPair<BackupMsg>],
-) -> Option<EncryptedSecretShare> {
+) -> anyhow::Result<Option<EncryptedShareForRecipient>> {
     for key_pair in backup_msg_key_pairs.iter() {
-        if let Ok(encrypted_share) = AnonymousBox::decrypt(key_pair, &wrapped_encrypted_shares) {
-            return Some(encrypted_share);
+        match AnonymousBox::decrypt(key_pair, wrapped_encrypted_share) {
+            Ok(serialized) => return Ok(Some(serialized.to_encrypted_share_for_recipient()?)),
+            Err(Error::FailedToDecrypt) => continue,
+            Err(e) => return Err(anyhow::anyhow!("Failed to unwrap share: {}", e)),
         }
     }
 
-    None // None of the provided keys could decrypt the share
+    Ok(None) // None of the provided keys could decrypt the share
 }
 
 /// Runs on a recovery contact's device to attempt to decrypt the provided `encrypted_share`
@@ -536,6 +555,119 @@ mod tests {
     }
 
     #[test]
+    fn test_recovery_contact_identities_are_hidden_from_backup_data() -> anyhow::Result<()> {
+        let (journalist_identity, journalist_signing_pair, _) =
+            create_test_journalist("journalist1".to_string())?;
+        let backup_admin_encryption_pair = create_test_backup_admin_encryption_key_pair();
+
+        // Recovery contacts with identities of very different lengths
+        let contact_ids = ["rc1", "a_much_longer_recovery_contact_identity"];
+        let recovery_contacts = contact_ids
+            .iter()
+            .map(|id| {
+                let (identity, _, messaging_pair) = create_test_journalist(id.to_string())?;
+                Ok(RecoveryContact {
+                    identity,
+                    latest_messaging_key: messaging_pair.public_key().clone(),
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+
+        let verified_backup_data = sentinel_create_backup(
+            create_test_vault_data(),
+            journalist_identity.clone(),
+            journalist_signing_pair.clone(),
+            backup_admin_encryption_pair.public_key().clone(),
+            recovery_contacts,
+            1,
+            now(),
+        )?;
+
+        // The server only learns the number of recovery contacts: all entries have the same
+        // length and the serialized backup data does not contain any of the identities
+        let backup_data = verified_backup_data.backup_data()?;
+        assert_eq!(backup_data.wrapped_encrypted_shares.len(), 2);
+        assert_eq!(
+            backup_data.wrapped_encrypted_shares[0].as_bytes().len(),
+            backup_data.wrapped_encrypted_shares[1].as_bytes().len()
+        );
+        let serialized = verified_backup_data.backup_data_bytes.as_bytes();
+        for id in contact_ids {
+            assert!(
+                !serialized.windows(id.len()).any(|w| w == id.as_bytes()),
+                "Serialized backup data leaks recovery contact {id}"
+            );
+        }
+
+        // The admin learns the identities after unwrapping
+        let backup_state = coverup_initiate_restore_step(
+            journalist_identity,
+            verified_backup_data.to_unverified()?,
+            journalist_signing_pair.public_key(),
+            std::slice::from_ref(&backup_admin_encryption_pair),
+            now(),
+        )?;
+        let restored_ids = backup_state
+            .encrypted_shares
+            .iter()
+            .map(|(id, _)| id.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(restored_ids, contact_ids);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_malformed_wrapped_share_plaintext_fails_restore() -> anyhow::Result<()> {
+        let (journalist_identity, journalist_signing_pair, _) =
+            create_test_journalist("journalist1".to_string())?;
+        let backup_admin_encryption_pair = create_test_backup_admin_encryption_key_pair();
+        let (_, _, recovery_contact_messaging_pair) =
+            create_test_journalist("recovery_contact1".to_string())?;
+
+        let recovery_contact = RecoveryContact {
+            identity: journalist_identity.clone(),
+            latest_messaging_key: recovery_contact_messaging_pair.public_key().clone(),
+        };
+        let signed_backup_data = sentinel_create_backup(
+            create_test_vault_data(),
+            journalist_identity.clone(),
+            journalist_signing_pair.clone(),
+            backup_admin_encryption_pair.public_key().clone(),
+            vec![recovery_contact],
+            1,
+            now(),
+        )?;
+
+        // A correctly encrypted wrapped share whose plaintext is not a recipient-tagged share,
+        // e.g. the layout used before recipients were moved inside the encrypted payload
+        let admin_pk = backup_admin_encryption_pair
+            .public_key()
+            .clone()
+            .to_public_encryption_key();
+        let old_layout_plaintext: Vec<u8> = vec![7; 64];
+        let malformed: AnonymousBox<Vec<u8>> =
+            AnonymousBox::encrypt(&admin_pk, old_layout_plaintext)?;
+
+        let mut backup_data = signed_backup_data.backup_data()?;
+        backup_data.wrapped_encrypted_shares[0] =
+            AnonymousBox::from_vec_unchecked(malformed.as_bytes().clone());
+        let signed_backup_data =
+            backup_data.to_backup_data_with_signature(&journalist_signing_pair)?;
+
+        let result = coverup_initiate_restore_step(
+            journalist_identity,
+            signed_backup_data,
+            journalist_signing_pair.public_key(),
+            std::slice::from_ref(&backup_admin_encryption_pair),
+            now(),
+        );
+        assert!(result.is_err(), "Malformed wrapped share must be rejected");
+
+        Ok(())
+    }
+
+    #[test]
     fn test_tampered_wrapped_encrypted_secret_shares_fail() -> anyhow::Result<()> {
         // Create test data
         let (journalist_identity, journalist_signing_pair, _) =
@@ -565,13 +697,11 @@ mod tests {
         // Tamper with the wrapped encrypted secret shares; for this first deserialize
         // the backup data, modify it, and then serialize it back
         let mut backup_data = signed_backup_data.backup_data()?;
-        let (recipient, first_share) = &backup_data.wrapped_encrypted_shares[0];
+        let first_share = &backup_data.wrapped_encrypted_shares[0];
         let first_share_bytes = &mut first_share.as_bytes().to_vec();
         first_share_bytes[0] ^= 0x01; // Flip a bit to simulate tampering
-        backup_data.wrapped_encrypted_shares[0] = (
-            recipient.clone(),
-            AnonymousBox::from_vec_unchecked(first_share_bytes.clone()),
-        );
+        backup_data.wrapped_encrypted_shares[0] =
+            AnonymousBox::from_vec_unchecked(first_share_bytes.clone());
 
         // Re-pack and re-sign the tampered data
         let signed_backup_data =
