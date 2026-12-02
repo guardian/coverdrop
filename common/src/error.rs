@@ -81,4 +81,6 @@ pub enum Error {
     SecretSharingTooFewShares(u64, u64),
     #[error("Share size mismatch; expected {0} bytes, but got {1}")]
     SecretSharingShareSizeMismatch(usize, usize),
+    #[error("Decrypted data is not a labelled backup secret share")]
+    SecretShareLabelInvalid,
 }

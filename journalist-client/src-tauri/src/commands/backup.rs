@@ -201,15 +201,31 @@ pub async fn unwrap_backup_secret_share(
         journalist_msg_key_pairs.len()
     );
 
-    let wrapped_share = sentinel_restore_try_unwrap_and_wrap_share_step(
+    let wrapped_share = match sentinel_restore_try_unwrap_and_wrap_share_step(
         encrypted_share,
         journalist_msg_key_pairs,
         backup_admin_encryption_key,
-    )
-    .ok()
-    .context(GenericSnafu {
-        ctx: "Failed to unwrap share",
-    })?;
+    ) {
+        Ok(wrapped_share) => wrapped_share,
+        Err(e)
+            if matches!(
+                e.downcast_ref::<common::Error>(),
+                Some(common::Error::SecretShareLabelInvalid)
+            ) =>
+        {
+            tracing::warn!("Refusing to unwrap data that is not a backup secret share");
+            return GenericSnafu {
+                ctx: "This is not a journalist vault backup secret share",
+            }
+            .fail();
+        }
+        Err(_) => {
+            return GenericSnafu {
+                ctx: "Failed to unwrap share",
+            }
+            .fail();
+        }
+    };
 
     let wrapped_share = wrapped_share.context(GenericSnafu {
         ctx: "No share could be unwrapped",

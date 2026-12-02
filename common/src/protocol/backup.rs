@@ -13,11 +13,14 @@ use crate::crypto::{
     SecretSharingShare, ShareCount, SingleShareSecretSharing,
 };
 use crate::padded_byte_vector::SteppingPaddedByteVector;
+pub use crate::protocol::backup_data::WrappedSecretShare;
 use crate::protocol::backup_data::{
     BackupData, BackupDataWithSignature, BackupEncryptedPaddedVault, BackupEncryptedSecretShare,
-    BackupEncryptedSecretShareWithRecipient, EncryptedSecretShare, VerifiedBackupData,
+    BackupEncryptedSecretShareWithRecipient, ContactShare, EncryptedSecretShare, ReturnedShare,
+    VerifiedBackupData,
 };
 use crate::protocol::roles::{JournalistId, JournalistMessaging};
+use crate::Error;
 use anyhow::Context;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -107,7 +110,7 @@ pub fn sentinel_create_backup(
         .zip(recovery_contacts.clone())
         .map(|(share, contact)| {
             let key = contact.latest_messaging_key.to_public_encryption_key();
-            AnonymousBox::encrypt(&key, share).context("Failed to encrypt share")
+            AnonymousBox::encrypt(&key, ContactShare::new(share)).context("Failed to encrypt share")
         })
         .collect::<Result<Vec<_>, _>>()?;
 
@@ -284,13 +287,13 @@ fn try_decrypt_wrapped_encrypted_share(
     None // None of the provided keys could decrypt the share
 }
 
-/// A secret share that is encrypted under the backup admin's encryption key.
-pub type WrappedSecretShare = AnonymousBox<SecretSharingShare>;
-
-/// Runs on a recovery contact's device to attempt to decrypt any of the provided
-/// `encrypted_share_candidates` using their own messaging key pairs. If successful, the decrypted
-/// share is then wrapped under the backup admin's encryption key for transport back to them.
-/// If none of the provided keys can decrypt any of the shares, `Ok(None)` is returned.
+/// Runs on a recovery contact's device to attempt to decrypt the provided `encrypted_share`
+/// using their own messaging key pairs. If successful, the decrypted share is then wrapped under
+/// the backup admin's encryption key for transport back to them.
+/// If none of the provided keys can decrypt the share, `Ok(None)` is returned.
+///
+/// The decrypted plaintext must carry the backup secret share label. If a key opens the box but
+/// the label is missing, this returns an error instead of trying further keys.
 pub fn sentinel_restore_try_unwrap_and_wrap_share_step(
     encrypted_share: EncryptedSecretShare,
     recovery_contact_messaging_key_pairs: Vec<SignedEncryptionKeyPair<JournalistMessaging>>,
@@ -298,15 +301,24 @@ pub fn sentinel_restore_try_unwrap_and_wrap_share_step(
 ) -> anyhow::Result<Option<WrappedSecretShare>> {
     let admin_key = backup_admin_encryption_key.to_public_encryption_key();
     for key_pair in recovery_contact_messaging_key_pairs.iter() {
-        if let Ok(share) = AnonymousBox::decrypt(key_pair, &encrypted_share) {
-            // Encrypt under the backup admin's key for transport back to them
-            let wrapped_share = AnonymousBox::encrypt(&admin_key, share)
-                .map_err(|e| anyhow::anyhow!("Failed to wrap decrypted share: {}", e))?;
-            return Ok(Some(wrapped_share));
+        match AnonymousBox::decrypt(key_pair, &encrypted_share) {
+            Ok(contact_share) => {
+                // Encrypt under the backup admin's key for transport back to them
+                let returned_share = ReturnedShare::new(contact_share.share()?);
+                let wrapped_share = AnonymousBox::encrypt(&admin_key, returned_share)
+                    .map_err(|e| anyhow::anyhow!("Failed to wrap decrypted share: {}", e))?;
+                return Ok(Some(wrapped_share));
+            }
+            Err(Error::FailedToDecrypt) => continue,
+            Err(Error::SecretShareLabelInvalid) => {
+                return Err(anyhow::Error::new(Error::SecretShareLabelInvalid)
+                    .context("Not a journalist vault backup secret share. Aborting."));
+            }
+            Err(e) => return Err(anyhow::anyhow!("Failed to unwrap share: {}", e)),
         }
     }
 
-    Ok(None) // None of the provided keys could decrypt any of the shares
+    Ok(None) // None of the provided keys could decrypt the share
 }
 
 /// Runs on the backup admin's device to complete the restoration of a Sentinel backup. It
@@ -333,13 +345,19 @@ pub fn coverup_finish_restore_step(
         ));
     }
 
-    // Unwrap the shares using the backup admin's encryption key pair
-    let unwrapped_shares: Vec<SecretSharingShare> = wrapped_shares
-        .iter()
-        .filter_map(|wrapped_share| {
-            try_decrypt_wrapped_share(wrapped_share.clone(), backup_admin_encryption_key_pairs)
-        })
-        .collect();
+    // Unwrap the shares using the backup admin's encryption key pair. A share that no key can
+    // open is skipped, but one that opens without the expected label is an error.
+    let mut unwrapped_shares: Vec<SecretSharingShare> = Vec::new();
+    for (index, wrapped_share) in wrapped_shares.iter().enumerate() {
+        match try_decrypt_wrapped_share(wrapped_share, backup_admin_encryption_key_pairs)? {
+            Some(share) => unwrapped_shares.push(share),
+            None => tracing::warn!(
+                "Skipping wrapped share {} of {}: none of the backup admin keys could decrypt it",
+                index + 1,
+                wrapped_shares.len()
+            ),
+        }
+    }
 
     if unwrapped_shares.len() < k as usize {
         return Err(anyhow::anyhow!(
@@ -375,16 +393,18 @@ pub fn coverup_finish_restore_step(
 }
 
 fn try_decrypt_wrapped_share(
-    wrapped_encrypted_shares: WrappedSecretShare,
+    wrapped_share: &WrappedSecretShare,
     backup_msg_key_pairs: &[SignedEncryptionKeyPair<BackupMsg>],
-) -> Option<SecretSharingShare> {
+) -> anyhow::Result<Option<SecretSharingShare>> {
     for key_pair in backup_msg_key_pairs.iter() {
-        if let Ok(encrypted_share) = AnonymousBox::decrypt(key_pair, &wrapped_encrypted_shares) {
-            return Some(encrypted_share);
+        match AnonymousBox::decrypt(key_pair, wrapped_share) {
+            Ok(returned_share) => return Ok(Some(returned_share.share()?)),
+            Err(Error::FailedToDecrypt) => continue,
+            Err(e) => return Err(anyhow::anyhow!("Failed to unwrap returned share: {}", e)),
         }
     }
 
-    None // None of the provided keys could decrypt the share
+    Ok(None) // None of the provided keys could decrypt the share
 }
 
 #[cfg(test)]
@@ -393,6 +413,7 @@ mod tests {
     use crate::api::models::journalist_id::JournalistIdentity;
     use crate::crypto::keys::encryption::{SignedEncryptionKeyPair, UnsignedEncryptionKeyPair};
     use crate::crypto::keys::signing::UnsignedSigningKeyPair;
+    use crate::crypto::Encryptable;
     use crate::protocol::roles::{JournalistId, JournalistMessaging, JournalistProvisioning};
     use crate::time::now;
 
@@ -1078,6 +1099,118 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Number of recovery contacts (n=256) exceeds maximum allowed"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_unwrap_step_refuses_unlabelled_plaintext() -> anyhow::Result<()> {
+        let backup_admin_encryption_pair = create_test_backup_admin_encryption_key_pair();
+        let (_, _, contact_messaging_pair) = create_test_journalist("contact1".to_string())?;
+
+        // A ciphertext sealed to the contact's messaging key that is not a backup share, e.g.
+        // a source message an attacker wants decrypted. It has the share's raw length.
+        let arbitrary_payload = SecretSharingShare::from_unencrypted_bytes(
+            b"not a labelled share, but 32 byte".to_vec(),
+        )?;
+        let unlabelled: AnonymousBox<SecretSharingShare> = AnonymousBox::encrypt(
+            &contact_messaging_pair
+                .public_key()
+                .clone()
+                .to_public_encryption_key(),
+            arbitrary_payload,
+        )?;
+        let unlabelled = EncryptedSecretShare::from_vec_unchecked(unlabelled.into());
+
+        let result = sentinel_restore_try_unwrap_and_wrap_share_step(
+            unlabelled,
+            vec![contact_messaging_pair],
+            backup_admin_encryption_pair.public_key().clone(),
+        );
+
+        let error = result.expect_err("An unlabelled plaintext must abort");
+        assert!(error.to_string().contains("Not a journalist vault backup"));
+        assert!(matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::SecretShareLabelInvalid)
+        ));
+        // The plaintext must not leak through the error
+        assert!(!error.to_string().contains("not a labelled share"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_unwrap_step_refuses_returned_share_label() -> anyhow::Result<()> {
+        let backup_admin_encryption_pair = create_test_backup_admin_encryption_key_pair();
+        let (_, _, contact_messaging_pair) = create_test_journalist("contact1".to_string())?;
+
+        // A share carrying the label of the other direction must not be accepted
+        let share = SecretSharingShare::from_unencrypted_bytes(vec![9u8; 32])?;
+        let returned_labelled: AnonymousBox<ReturnedShare> = AnonymousBox::encrypt(
+            &contact_messaging_pair
+                .public_key()
+                .clone()
+                .to_public_encryption_key(),
+            ReturnedShare::new(share),
+        )?;
+        let wrong_direction = EncryptedSecretShare::from_vec_unchecked(returned_labelled.into());
+
+        let result = sentinel_restore_try_unwrap_and_wrap_share_step(
+            wrong_direction,
+            vec![contact_messaging_pair],
+            backup_admin_encryption_pair.public_key().clone(),
+        );
+
+        assert!(result.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_finish_step_rejects_unlabelled_returned_share() -> anyhow::Result<()> {
+        let (journalist_identity, journalist_signing_pair, _) =
+            create_test_journalist("journalist1".to_string())?;
+        let backup_admin_encryption_pair = create_test_backup_admin_encryption_key_pair();
+        let (_, _, contact_messaging_pair) = create_test_journalist("contact1".to_string())?;
+
+        let verified_backup_data = sentinel_create_backup(
+            create_test_vault_data(),
+            journalist_identity.clone(),
+            journalist_signing_pair.clone(),
+            backup_admin_encryption_pair.public_key().clone(),
+            vec![RecoveryContact {
+                identity: journalist_identity.clone(),
+                latest_messaging_key: contact_messaging_pair.public_key().clone(),
+            }],
+            1,
+            now(),
+        )?;
+        let backup_state = coverup_initiate_restore_step(
+            journalist_identity,
+            verified_backup_data.to_unverified()?,
+            journalist_signing_pair.public_key(),
+            std::slice::from_ref(&backup_admin_encryption_pair),
+            now(),
+        )?;
+
+        // A box sealed to the admin key whose plaintext carries no label
+        let raw_share = SecretSharingShare::from_unencrypted_bytes(vec![9u8; 32])?;
+        let unlabelled: AnonymousBox<SecretSharingShare> = AnonymousBox::encrypt(
+            &backup_admin_encryption_pair
+                .public_key()
+                .clone()
+                .to_public_encryption_key(),
+            raw_share,
+        )?;
+        let unlabelled = WrappedSecretShare::from_vec_unchecked(unlabelled.into());
+
+        let result = coverup_finish_restore_step(
+            backup_state,
+            vec![unlabelled],
+            &[backup_admin_encryption_pair],
+            1,
+        );
+        assert!(result.is_err());
 
         Ok(())
     }

@@ -15,6 +15,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::Decode;
 use std::fmt::Debug;
+use std::marker::PhantomData;
+use zeroize::Zeroize;
 
 /// We pad the Sentinel backups to the next multiple of 1 MiB.
 pub const BACKUP_PADDING_STEPS: usize = 1024 * 1024;
@@ -46,8 +48,121 @@ impl BackupEncryptedPaddedVault {
     }
 }
 
+/// Label inside the plaintext of a secret share that is encrypted for a recovery contact.
+pub const CONTACT_SHARE_LABEL: &[u8] = b"journalist-vault-backup-secret-share";
+
+/// Label inside the plaintext of a secret share that a recovery contact returns to the backup
+/// admin.
+pub const RETURNED_SHARE_LABEL: &[u8] = b"journalist-vault-backup-secret-share-returned";
+
+/// Marker type that fixes the label of a [`LabelledShare`].
+pub trait ShareLabel {
+    const LABEL: &'static [u8];
+}
+
+pub struct ContactShareLabel;
+impl ShareLabel for ContactShareLabel {
+    const LABEL: &'static [u8] = CONTACT_SHARE_LABEL;
+}
+
+pub struct ReturnedShareLabel;
+impl ShareLabel for ReturnedShareLabel {
+    const LABEL: &'static [u8] = RETURNED_SHARE_LABEL;
+}
+
+/// The plaintext of a sealed share: `label_len (1 byte) || label || share`.
+///
+/// Sealed boxes do not authenticate any associated data, so the label has to live inside the
+/// plaintext. Decrypting fails with [`Error::SecretShareLabelMismatch`] if the label is missing or
+/// wrong.
+pub struct LabelledShare<L: ShareLabel> {
+    encoded: Vec<u8>,
+    marker: PhantomData<L>,
+}
+
+impl<L: ShareLabel> LabelledShare<L> {
+    pub fn new(mut share: SecretSharingShare) -> Self {
+        let share_bytes = share.as_unencrypted_bytes();
+        let mut encoded = Vec::with_capacity(1 + L::LABEL.len() + share_bytes.len());
+        encoded.push(L::LABEL.len() as u8);
+        encoded.extend_from_slice(L::LABEL);
+        encoded.extend_from_slice(share_bytes);
+        share.zeroize();
+        Self {
+            encoded,
+            marker: PhantomData,
+        }
+    }
+
+    /// Returns a copy of the share without its label.
+    pub fn share(&self) -> Result<SecretSharingShare, Error> {
+        let share_bytes = self
+            .encoded
+            .get(1 + L::LABEL.len()..)
+            .ok_or(Error::SecretShareLabelInvalid)?
+            .to_vec();
+        SecretSharingShare::from_unencrypted_bytes(share_bytes)
+    }
+}
+
+impl<L: ShareLabel> Encryptable for LabelledShare<L> {
+    fn as_unencrypted_bytes(&self) -> &[u8] {
+        &self.encoded
+    }
+
+    fn from_unencrypted_bytes(bytes: Vec<u8>) -> Result<Self, Error> {
+        let label_matches = bytes.split_first().is_some_and(|(len, rest)| {
+            usize::from(*len) == L::LABEL.len() && rest.starts_with(L::LABEL)
+        });
+        if !label_matches {
+            return Err(Error::SecretShareLabelInvalid);
+        }
+        Ok(Self {
+            encoded: bytes,
+            marker: PhantomData,
+        })
+    }
+}
+
+impl<L: ShareLabel> Clone for LabelledShare<L> {
+    fn clone(&self) -> Self {
+        Self {
+            encoded: self.encoded.clone(),
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<L: ShareLabel> PartialEq for LabelledShare<L> {
+    fn eq(&self, other: &Self) -> bool {
+        self.encoded == other.encoded
+    }
+}
+
+impl<L: ShareLabel> Eq for LabelledShare<L> {}
+
+impl<L: ShareLabel> Drop for LabelledShare<L> {
+    fn drop(&mut self) {
+        self.encoded.zeroize();
+    }
+}
+
+impl<L: ShareLabel> Debug for LabelledShare<L> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LabelledShare")
+            .field("len", &self.encoded.len())
+            .finish()
+    }
+}
+
+/// A secret share, labelled for a recovery contact.
+pub type ContactShare = LabelledShare<ContactShareLabel>;
+
+/// A secret share, labelled for the way back from a recovery contact to the backup admin.
+pub type ReturnedShare = LabelledShare<ReturnedShareLabel>;
+
 /// A secret share encrypted under another journalists messaging key.
-pub type EncryptedSecretShare = AnonymousBox<SecretSharingShare>;
+pub type EncryptedSecretShare = AnonymousBox<ContactShare>;
 
 impl Encryptable for EncryptedSecretShare {
     fn as_unencrypted_bytes(&self) -> &[u8] {
@@ -55,9 +170,7 @@ impl Encryptable for EncryptedSecretShare {
     }
 
     fn from_unencrypted_bytes(bytes: Vec<u8>) -> Result<Self, Error> {
-        Ok(AnonymousBox::<SecretSharingShare>::from_vec_unchecked(
-            bytes,
-        ))
+        Ok(AnonymousBox::<ContactShare>::from_vec_unchecked(bytes))
     }
 }
 
@@ -69,9 +182,26 @@ impl EncryptedSecretShare {
                 s
             )
         })?;
-        Ok(AnonymousBox::<SecretSharingShare>::from_vec_unchecked(
-            bytes,
-        ))
+        Ok(AnonymousBox::<ContactShare>::from_vec_unchecked(bytes))
+    }
+
+    pub fn to_base64_string(&self) -> String {
+        BASE64_STANDARD_NO_PAD.encode(self.as_bytes())
+    }
+}
+
+/// A secret share that a recovery contact encrypted under the backup admin's encryption key.
+pub type WrappedSecretShare = AnonymousBox<ReturnedShare>;
+
+impl WrappedSecretShare {
+    pub fn from_base64_string(s: &str) -> anyhow::Result<Self> {
+        let bytes = BASE64_STANDARD_NO_PAD.decode(s).with_context(|| {
+            format!(
+                "Failed to decode WrappedSecretShare from base64 string: {}",
+                s
+            )
+        })?;
+        Ok(AnonymousBox::<ReturnedShare>::from_vec_unchecked(bytes))
     }
 
     pub fn to_base64_string(&self) -> String {
@@ -280,6 +410,45 @@ mod tests {
         assert_eq!(original_share, decoded_share);
 
         Ok(())
+    }
+
+    #[test]
+    fn labelled_share_round_trip() -> Result<(), Error> {
+        let share = SecretSharingShare::from_unencrypted_bytes(vec![7u8; 32])?;
+        let labelled = ContactShare::new(share.clone());
+
+        let decoded =
+            ContactShare::from_unencrypted_bytes(labelled.as_unencrypted_bytes().to_vec())?;
+        assert!(decoded.share().unwrap() == share);
+        Ok(())
+    }
+
+    #[test]
+    fn labelled_share_rejects_missing_or_wrong_label() {
+        let share = SecretSharingShare::from_unencrypted_bytes(vec![7u8; 32]).unwrap();
+
+        // Unlabelled share bytes, as in backups created before labels were introduced
+        let result = ContactShare::from_unencrypted_bytes(vec![7u8; 32]);
+        assert!(matches!(result, Err(Error::SecretShareLabelInvalid)));
+
+        // Arbitrary and empty payloads
+        assert!(ContactShare::from_unencrypted_bytes(b"hello".to_vec()).is_err());
+        assert!(ContactShare::from_unencrypted_bytes(vec![]).is_err());
+
+        // The contact and returned labels are not interchangeable in either direction, even
+        // though one label is a prefix of the other
+        let returned = ReturnedShare::new(share.clone());
+        let result = ContactShare::from_unencrypted_bytes(returned.as_unencrypted_bytes().to_vec());
+        assert!(matches!(result, Err(Error::SecretShareLabelInvalid)));
+        let contact = ContactShare::new(share);
+        let result = ReturnedShare::from_unencrypted_bytes(contact.as_unencrypted_bytes().to_vec());
+        assert!(matches!(result, Err(Error::SecretShareLabelInvalid)));
+
+        // Truncated label
+        let result = ContactShare::from_unencrypted_bytes(
+            contact.as_unencrypted_bytes()[..CONTACT_SHARE_LABEL.len()].to_vec(),
+        );
+        assert!(matches!(result, Err(Error::SecretShareLabelInvalid)));
     }
 
     #[test]
