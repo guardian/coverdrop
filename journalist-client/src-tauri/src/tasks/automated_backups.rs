@@ -1,6 +1,8 @@
 use crate::{
     app_state::PublicInfo,
-    model::{AlertLevel, BackendToFrontendEvent, BackupAttemptFailureReason},
+    model::{
+        AlertLevel, BackendToFrontendEvent, BackupAttemptFailureReason, RecoveryContactStatus,
+    },
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -25,6 +27,23 @@ use tauri::AppHandle;
 use tokio::sync::Mutex;
 
 const NUM_FAILED_ATTEMPTS_BEFORE_ALERT: u32 = 5;
+
+/// A recovery contact is only active if their latest messaging key remains valid for longer than
+/// this. Once the key expires the contact can no longer unwrap their share.
+const RECOVERY_CONTACT_KEY_MIN_VALIDITY: Duration = Duration::days(3);
+
+/// Classifies a recovery contact by the expiry of their latest messaging key, if they have one.
+pub fn recovery_contact_key_status(
+    not_valid_after: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> RecoveryContactStatus {
+    match not_valid_after {
+        Some(not_valid_after) if not_valid_after > now + RECOVERY_CONTACT_KEY_MIN_VALIDITY => {
+            RecoveryContactStatus::Active
+        }
+        _ => RecoveryContactStatus::Inactive,
+    }
+}
 
 #[derive(Clone)]
 pub struct BackupManager {
@@ -160,6 +179,9 @@ impl BackupManager {
                 })?;
 
             let recovery_contact_journalist_ids = vault.get_backup_contacts().await?;
+            let num_recovery_contacts_selected = recovery_contact_journalist_ids.len();
+
+            // Only active contacts get a share, since the others may not be able to unwrap it.
             let recovery_contacts = recovery_contact_journalist_ids
                 .iter()
                 .flat_map(|id| {
@@ -169,10 +191,16 @@ impl BackupManager {
                         latest_messaging_key: latest_messaging_key.clone(),
                     })
                 })
+                .filter(|contact| {
+                    recovery_contact_key_status(
+                        Some(contact.latest_messaging_key.not_valid_after),
+                        now,
+                    ) == RecoveryContactStatus::Active
+                })
                 .collect::<Vec<_>>();
+            let num_recovery_contacts_active = recovery_contacts.len();
 
-            let num_recovery_contacts_selected = recovery_contact_journalist_ids.len();
-            let num_recovery_contacts_with_keys = recovery_contacts.len();
+            // The user hasn't selected enough recovery contacts. This is mainly to handle the transition raising k to 2.
             if num_recovery_contacts_selected < SECRET_SHARING_K_VALUE {
                 tracing::warn!(
                     "Fewer than {} recovery contacts found when trying to create backup.",
@@ -181,25 +209,29 @@ impl BackupManager {
                 return Ok(Some(
                     BackupAttemptFailureReason::InsufficientRecoveryContactsSelected,
                 ));
-            } else if num_recovery_contacts_with_keys < SECRET_SHARING_K_VALUE {
+            // The user has enough contacts selected but not enough of them are active.
+            } else if num_recovery_contacts_active < SECRET_SHARING_K_VALUE {
                 tracing::warn!(
-                    "Fewer than {} recovery contacts with valid keys found when trying to create backup.",
+                    "Fewer than {} active recovery contacts found when trying to create backup.",
                     SECRET_SHARING_K_VALUE
                 );
                 return Ok(Some(
                     BackupAttemptFailureReason::InsufficientRecoveryContactsWithValidKeys,
                 ));
-            } else if num_recovery_contacts_with_keys < SECRET_SHARING_N_VALUE {
-                tracing::info!(
-                    "Number of recovery contacts with valid keys ({}) is less than the total number of shares to create ({}) but greater than the number required to restore ({}). Continuing with backup.",
-                    num_recovery_contacts_with_keys,
+            // There are at least k but fewer than n active recovery contacts.
+            // Proceed with the backup, but warn the user so they can choose their recovery contacts again.
+            } else if num_recovery_contacts_active < SECRET_SHARING_N_VALUE {
+                tracing::warn!(
+                    "Number of active recovery contacts ({}) is less than the number of shares to create ({}) but not less than the number required to restore ({}). Continuing with backup.",
+                    num_recovery_contacts_active,
                     SECRET_SHARING_N_VALUE,
                     SECRET_SHARING_K_VALUE
                 );
+                app_handle.emit_backup_contacts_missing_keys_event(num_recovery_contacts_active)?;
             } else {
                 tracing::info!(
-                    "Found keys for all {} recovery contacts for backup.",
-                    num_recovery_contacts_with_keys
+                    "All {} recovery contacts are active.",
+                    num_recovery_contacts_active
                 );
             }
 
@@ -305,5 +337,37 @@ impl Task for AutomatedBackups {
 
     fn interval(&self) -> Duration {
         Duration::minutes(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_contact_is_active_only_if_key_outlasts_min_validity() {
+        let now = time::now();
+        let status = |not_valid_after| recovery_contact_key_status(not_valid_after, now);
+
+        assert_eq!(status(None), RecoveryContactStatus::Inactive);
+        assert_eq!(
+            status(Some(now - Duration::minutes(1))),
+            RecoveryContactStatus::Inactive
+        );
+        assert_eq!(status(Some(now)), RecoveryContactStatus::Inactive);
+        assert_eq!(
+            status(Some(now + Duration::minutes(1))),
+            RecoveryContactStatus::Inactive
+        );
+        assert_eq!(
+            status(Some(now + RECOVERY_CONTACT_KEY_MIN_VALIDITY)),
+            RecoveryContactStatus::Inactive
+        );
+        assert_eq!(
+            status(Some(
+                now + RECOVERY_CONTACT_KEY_MIN_VALIDITY + Duration::minutes(1)
+            )),
+            RecoveryContactStatus::Active
+        );
     }
 }

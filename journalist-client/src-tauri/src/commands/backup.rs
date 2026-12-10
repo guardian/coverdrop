@@ -2,13 +2,16 @@ use crate::app_state::AppStateHandle;
 use crate::error::{
     CommandError, GenericSnafu, IoSnafu, PublicInfoUnavailableSnafu, VaultLockedSnafu, VaultSnafu,
 };
-use crate::model::{BackupChecks, VaultState};
+use crate::model::{BackupChecks, BackupContactCandidateStatus, VaultState};
+use crate::tasks::recovery_contact_key_status;
 use common::api::models::journalist_id::JournalistIdentity;
 use common::protocol::backup::sentinel_restore_try_unwrap_and_wrap_share_step;
 use common::protocol::backup_data::EncryptedSecretShare;
+use common::protocol::constants::SECRET_SHARING_N_VALUE;
 use common::time;
 use journalist_vault::BackupHistoryEntry;
 use snafu::{OptionExt, ResultExt};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::{fs, process};
 use tauri::State;
@@ -139,6 +142,29 @@ pub async fn get_backup_contacts(
 }
 
 #[tauri::command]
+pub async fn get_backup_contact_candidate_statuses(
+    app: State<'_, AppStateHandle>,
+) -> Result<Vec<BackupContactCandidateStatus>, CommandError> {
+    let public_info = app.public_info().await;
+    let public_info = public_info.as_ref().context(PublicInfoUnavailableSnafu)?;
+    let now = time::now();
+
+    let statuses = public_info
+        .journalist_profiles
+        .iter()
+        .map(|profile| {
+            let latest_key = public_info.keys.latest_journalist_msg_pk(&profile.id);
+            BackupContactCandidateStatus {
+                journalist_id: profile.id.clone(),
+                status: recovery_contact_key_status(latest_key.map(|key| key.not_valid_after), now),
+            }
+        })
+        .collect();
+
+    Ok(statuses)
+}
+
+#[tauri::command]
 pub async fn get_backup_history(
     app: State<'_, AppStateHandle>,
 ) -> Result<Vec<BackupHistoryEntry>, CommandError> {
@@ -153,6 +179,19 @@ pub async fn set_backup_contacts(
     app: State<'_, AppStateHandle>,
     contacts: Vec<JournalistIdentity>,
 ) -> Result<(), CommandError> {
+    if contacts.len() > SECRET_SHARING_N_VALUE {
+        return Err(GenericSnafu {
+            ctx: "Too many backup contacts selected",
+        }
+        .build());
+    }
+    if contacts.iter().collect::<HashSet<_>>().len() != contacts.len() {
+        return Err(GenericSnafu {
+            ctx: "Backup contacts must be distinct",
+        }
+        .build());
+    }
+
     let vault = app.inner().vault().await.context(VaultLockedSnafu)?;
     vault
         .set_backup_contacts(contacts)

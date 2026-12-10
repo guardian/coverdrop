@@ -313,7 +313,7 @@ export const SettingsPopover = ({
               icon="accessibility"
               onClick={chooseBackupContactClicked}
             >
-              Choose backup contact
+              Choose backup contacts
             </EuiContextMenuItem>
           }
           <EuiContextMenuItem icon="save" onClick={backUpVaultClicked}>

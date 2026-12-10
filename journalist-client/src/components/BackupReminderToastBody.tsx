@@ -16,9 +16,9 @@ export const BackupReminderToastBody = ({
     VAULT_TOO_LARGE:
       "the vault size exceeds maximum backup size. Please contact the I&R team and perform a manual backup.",
     INSUFFICIENT_RECOVERY_CONTACTS_SELECTED:
-      "not enough recovery contacts are selected. Please select more recovery contacts and perform a manual backup.",
+      "not enough recovery contacts are selected. Please select more recovery contacts.",
     INSUFFICIENT_RECOVERY_CONTACTS_WITH_VALID_KEYS:
-      "not enough recovery contacts have valid keys. Please update your recovery contacts and perform a manual backup.",
+      "not enough active recovery contacts. Please update your recovery contacts.",
     S3: "an S3 storage error occurred. Please perform a manual backup.",
     UNKNOWN: "an unknown error occurred. Please perform a manual backup.",
   };

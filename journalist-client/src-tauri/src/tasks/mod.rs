@@ -7,7 +7,7 @@ mod rotate_journalist_keys;
 mod send_journalist_messages;
 mod sync_public_keys;
 
-pub use automated_backups::{AutomatedBackups, BackupManager};
+pub use automated_backups::{recovery_contact_key_status, AutomatedBackups, BackupManager};
 pub use clean_up_vault::CleanUpVault;
 pub use group_messaging::PollDeliveryService;
 pub use pull_dead_drops::PullDeadDrops;

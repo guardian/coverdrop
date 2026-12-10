@@ -31,4 +31,7 @@ export const sizes = {
   restoreBackupSecretShareModal: {
     width: "80vh",
   },
+  chooseBackupContactModal: {
+    width: widths.genericModalWidth,
+  },
 } as const satisfies Sizes;

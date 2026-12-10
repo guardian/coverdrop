@@ -12,6 +12,7 @@ enum EventType {
     JournalistKeysRotated,
     AutomatedBackup,
     ManualBackupRequired,
+    BackupContactsMissingKeys,
     GroupChange,
     // a generic alert / notification event
     Alert,
@@ -25,6 +26,7 @@ impl EventType {
             EventType::JournalistKeysRotated => "journalist_keys_rotated",
             EventType::AutomatedBackup => "automated_backup",
             EventType::ManualBackupRequired => "manual_backup_required",
+            EventType::BackupContactsMissingKeys => "backup_contacts_missing_keys",
             EventType::GroupChange => "group_change",
             EventType::Alert => "notification",
         }
@@ -58,6 +60,13 @@ pub trait BackendToFrontendEvent {
     fn emit_manual_backup_required_event(
         &self,
         required: Option<BackupAttemptFailureReason>,
+    ) -> anyhow::Result<()>;
+    /// Tells the frontend that a backup was created with fewer recovery contacts than selected
+    /// because some of them have no valid messaging key. The payload is the number of recovery
+    /// contacts that did have a valid key.
+    fn emit_backup_contacts_missing_keys_event(
+        &self,
+        num_contacts_with_keys: usize,
     ) -> anyhow::Result<()>;
     fn emit_group_change(&self, group_id: GroupId) -> anyhow::Result<()>;
 
@@ -100,6 +109,17 @@ impl BackendToFrontendEvent for AppHandle {
         required: Option<BackupAttemptFailureReason>,
     ) -> anyhow::Result<()> {
         self.emit(EventType::ManualBackupRequired.as_str(), required)?;
+        Ok(())
+    }
+
+    fn emit_backup_contacts_missing_keys_event(
+        &self,
+        num_contacts_with_keys: usize,
+    ) -> anyhow::Result<()> {
+        self.emit(
+            EventType::BackupContactsMissingKeys.as_str(),
+            num_contacts_with_keys,
+        )?;
         Ok(())
     }
 

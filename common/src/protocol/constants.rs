@@ -358,10 +358,10 @@ pub const MAX_BACKGROUND_DURATION: Duration = Duration::minutes(5);
 // See https://github.com/Aleph-Alpha/ts-rs/issues/441
 
 // The minimum number of shares required to reconstruct the backup secret. Must be <= N.
-pub const SECRET_SHARING_K_VALUE: usize = 1;
+pub const SECRET_SHARING_K_VALUE: usize = 2;
 
 // The total number of shares to create for the backup secret. Must be >= K.
-pub const SECRET_SHARING_N_VALUE: usize = 1;
+pub const SECRET_SHARING_N_VALUE: usize = 3;
 
 // U2C and J2C messages should have different lengths.
 const _: () = assert!(

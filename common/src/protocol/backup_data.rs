@@ -3,7 +3,7 @@ use crate::crypto::keys::signing::traits::PublicSigningKey;
 use crate::crypto::keys::signing::{SignedPublicSigningKey, SignedSigningKeyPair};
 use crate::crypto::keys::untrusted::signing::UntrustedSignedPublicSigningKey;
 use crate::crypto::{
-    AnonymousBox, Encryptable, SecretBox, SecretSharingShare, Signable, Signature,
+    AnonymousBox, Encryptable, SecretBox, SecretSharingShare, ShareCount, Signable, Signature,
 };
 use crate::padded_byte_vector::SteppingPaddedByteVector;
 use crate::protocol::roles::JournalistId;
@@ -346,7 +346,19 @@ pub struct BackupData {
     /// after decrypting the entry with the backup admin key, so the number of recovery contacts
     /// is all that can be learned from this list without that key.
     pub wrapped_encrypted_shares: Vec<BackupEncryptedSecretShare>,
+    /// The number of shares required to restore this backup. Backups created before this field
+    /// was introduced always used a threshold of one.
+    /// TODO this default can be removed in 14 days, when all backups created without a k value are
+    /// removed from S3.
+    /// https://github.com/guardian/coverdrop-internal/issues/4376
+    #[serde(default = "legacy_threshold_k")]
+    pub threshold_k: ShareCount,
     pub created_at: DateTime<Utc>,
+}
+
+/// The threshold `k` that was used by all backups that do not record it explicitly.
+pub fn legacy_threshold_k() -> ShareCount {
+    1
 }
 
 impl BackupData {
@@ -495,6 +507,37 @@ mod tests {
         // Reserializing should yield the same bytes
         let reserialized_bytes = deserialized_backup_data.to_bytes()?;
         assert_eq!(bytes.0, reserialized_bytes.0);
+        Ok(())
+    }
+
+    #[test]
+    fn backup_data_without_threshold_defaults_to_legacy_threshold() -> anyhow::Result<()> {
+        // The layout of `BackupData` from before `threshold_k` was introduced
+        #[derive(Serialize)]
+        struct LegacyBackupData {
+            journalist_identity: JournalistIdentity,
+            #[serde(with = "BackupEncryptedPaddedVault")]
+            backup_encrypted_padded_vault: BackupEncryptedPaddedVault,
+            wrapped_encrypted_shares: Vec<BackupEncryptedSecretShare>,
+            created_at: DateTime<Utc>,
+        }
+
+        let current = _create_sample_backup_data()?;
+        let legacy = LegacyBackupData {
+            journalist_identity: current.journalist_identity.clone(),
+            backup_encrypted_padded_vault: current.backup_encrypted_padded_vault.clone(),
+            wrapped_encrypted_shares: current.wrapped_encrypted_shares.clone(),
+            created_at: current.created_at,
+        };
+
+        let legacy_bytes = serde_cbor::to_vec(&legacy)?;
+        let deserialized = BackupData::from_bytes(&legacy_bytes)?;
+
+        assert_eq!(deserialized.threshold_k, 1);
+        assert_eq!(
+            deserialized.wrapped_encrypted_shares,
+            current.wrapped_encrypted_shares
+        );
         Ok(())
     }
 
@@ -692,6 +735,7 @@ mod tests {
             journalist_identity,
             backup_encrypted_padded_vault,
             wrapped_encrypted_shares: vec![backup_encrypted_share_1, backup_encrypted_share_2],
+            threshold_k: 2,
             created_at: now(),
         };
         Ok(backup_data)

@@ -1,4 +1,5 @@
 import { BackupChecks } from "../model/bindings/BackupChecks";
+import { BackupContactCandidateStatus } from "../model/bindings/BackupContactCandidateStatus";
 import { BackupHistoryEntry } from "../model/bindings/BackupHistoryEntry";
 import { JournalistIdentity } from "../model/bindings/JournalistIdentity";
 import { invokeWithErrorMessage } from "./invokeWithErrorMessage";
@@ -17,6 +18,12 @@ export const ejectBackupVolume = (): Promise<boolean> => {
 
 export const getBackupContacts = (): Promise<JournalistIdentity[]> => {
   return invokeWithErrorMessage("get_backup_contacts");
+};
+
+export const getBackupContactCandidateStatuses = (): Promise<
+  BackupContactCandidateStatus[]
+> => {
+  return invokeWithErrorMessage("get_backup_contact_candidate_statuses");
 };
 
 export const getBackupHistory = (): Promise<BackupHistoryEntry[]> => {

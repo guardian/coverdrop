@@ -1,19 +1,22 @@
 import { EuiButton, EuiFlexGroup, EuiFlexItem } from "@elastic/eui";
+import { SECRET_SHARING_N_VALUE } from "../constants";
 
 type SetBackupContactReminderToastBodyProps = {
+  numCurrentContacts: number;
   openBackupContactModal: () => void;
   remove: () => void;
 };
 
 export const SetBackupContactReminderToastBody = ({
+  numCurrentContacts,
   openBackupContactModal,
   remove,
 }: SetBackupContactReminderToastBodyProps) => {
   return (
     <div>
       <p>
-        You have not set a backup contact. Please choose a trusted contact to
-        help you recover your vault if needed.
+        Please choose {SECRET_SHARING_N_VALUE - numCurrentContacts} more trusted
+        contacts to help you recover your vault if needed.
       </p>
       <EuiFlexGroup justifyContent="flexEnd" gutterSize="s">
         <EuiFlexItem grow={false}>
@@ -24,7 +27,7 @@ export const SetBackupContactReminderToastBody = ({
               remove();
             }}
           >
-            Choose a backup contact
+            Choose backup contacts
           </EuiButton>
         </EuiFlexItem>
       </EuiFlexGroup>

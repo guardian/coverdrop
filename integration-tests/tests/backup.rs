@@ -8,6 +8,7 @@ use common::protocol::backup::{
     sentinel_put_backup_data_to_s3, sentinel_restore_try_unwrap_and_wrap_share_step,
 };
 use common::protocol::backup_data::EncryptedSecretShare;
+use common::protocol::constants::{SECRET_SHARING_K_VALUE, SECRET_SHARING_N_VALUE};
 use common::{
     api::forms::{PostBackupIdKeyForm, PostBackupMsgKeyForm},
     backup::{
@@ -131,17 +132,19 @@ async fn backup_scenario() {
         .unwrap()
         .unwrap();
 
-    // Create recovery contact which is another journalist who can help recover the vault
-    let (recovery_contact_vault, recovery_contact_messaging_pair) =
-        create_recovery_contact_vault_and_return_messaging_keys(&stack).await;
+    // Create the recovery contacts who are other journalists who can help recover the vault.
+    // Each of them has their own vault and messaging keys.
+    let mut recovery_contacts = Vec::new();
+    for index in 1..=SECRET_SHARING_N_VALUE {
+        recovery_contacts.push(create_recovery_contact(&stack, index).await);
+    }
+    let recovery_contact_list = recovery_contacts
+        .iter()
+        .map(|(contact, _)| contact.clone())
+        .collect::<Vec<_>>();
 
     // Create the signed backup data
     let journalist_vault_bytes = stack.load_static_journalist_vault_bytes().await;
-    let recovery_contact = RecoveryContact {
-        identity: recovery_contact_vault.journalist_id().await.unwrap(),
-        latest_messaging_key: recovery_contact_messaging_pair.public_key().clone(),
-    };
-
     let anchor_org_pks = stack.keys().anchor_org_pks();
 
     // Get the backup keys from the api first to simulate a real world scenario
@@ -168,8 +171,8 @@ async fn backup_scenario() {
         journalist_identity.clone(),
         journalist_signing_pair.clone(),
         backup_encryption_key_from_api.clone(),
-        vec![recovery_contact.clone()],
-        1, // k=1
+        recovery_contact_list.clone(),
+        SECRET_SHARING_K_VALUE.try_into().unwrap(),
         stack.now(),
     )
     .expect("Failed to create backup");
@@ -224,23 +227,27 @@ async fn backup_scenario() {
     )
     .expect("Failed to initiate restore");
 
-    // Recovery contact unwraps share
-    let encrypted_share_for_contact = &backup_state.encrypted_shares[0].1;
-    let wrapped_share = sentinel_restore_try_unwrap_and_wrap_share_step(
-        encrypted_share_for_contact.clone(),
-        vec![recovery_contact_messaging_pair.clone()],
+    // Recovery contacts 1 and 3 unwrap their shares
+    let wrapped_share_1 = sentinel_restore_try_unwrap_and_wrap_share_step(
+        backup_state.encrypted_shares[0].1.clone(),
+        vec![recovery_contacts[0].1.clone()],
         backup_encryption_key_2b.public_key().clone(),
     )
-    .expect("Failed to unwrap share")
+    .expect("Failed to unwrap share 1")
+    .expect("No share could be unwrapped");
+    let wrapped_share_3 = sentinel_restore_try_unwrap_and_wrap_share_step(
+        backup_state.encrypted_shares[2].1.clone(),
+        vec![recovery_contacts[2].1.clone()],
+        backup_encryption_key_2b.public_key().clone(),
+    )
+    .expect("Failed to unwrap share 3")
     .expect("No share could be unwrapped");
 
-    // Complete restore
-    let k = 1;
+    // Complete restore. The threshold is read from the signed backup data.
     let restored_vault = coverup_finish_restore_step(
         backup_state,
-        vec![wrapped_share.clone()],
+        vec![wrapped_share_1, wrapped_share_3],
         std::slice::from_ref(&backup_encryption_key_2b),
-        k,
     )
     .expect("Failed to finish restore");
 
@@ -307,21 +314,40 @@ async fn backup_scenario() {
         })
         .collect::<Vec<_>>();
 
-    // Hand over to recovery contact to unwrap and rewrap the share
-    let encrypted_share_for_contact = &encrypted_shares[0].1;
-    let rewrapped_share = sentinel_restore_try_unwrap_and_wrap_share_step(
-        encrypted_share_for_contact.clone(),
-        vec![recovery_contact_messaging_pair],
+    // Recovery contacts 1 and 2 unwrap and re-wrap their shares
+    let rewrapped_share_1 = sentinel_restore_try_unwrap_and_wrap_share_step(
+        encrypted_shares[0].1.clone(),
+        vec![recovery_contacts[0].1.clone()],
         backup_encryption_key_2b.public_key().clone(),
     )
-    .expect("Failed to unwrap share")
+    .expect("Failed to unwrap share 1")
     .expect("No share could be unwrapped");
+    let rewrapped_share_2 = sentinel_restore_try_unwrap_and_wrap_share_step(
+        encrypted_shares[1].1.clone(),
+        vec![recovery_contacts[1].1.clone()],
+        backup_encryption_key_2b.public_key().clone(),
+    )
+    .expect("Failed to unwrap share 2")
+    .expect("No share could be unwrapped");
+    let rewrapped_shares = vec![rewrapped_share_1, rewrapped_share_2];
+    assert_eq!(rewrapped_shares.len(), SECRET_SHARING_K_VALUE);
+
+    // Fewer than K shares must not be enough to restore the vault
+    let restore_with_too_few_shares = admin::backup_complete_restore(
+        &backup_output_path,
+        &backup_recovery_dir,
+        stack.keys_path(),
+        rewrapped_shares[..SECRET_SHARING_K_VALUE - 1].to_vec(),
+        stack.now(),
+    )
+    .await;
+    assert!(restore_with_too_few_shares.is_err());
 
     let restored_vault_via_cli_path = admin::backup_complete_restore(
         &backup_output_path,
         &backup_recovery_dir,
         stack.keys_path(),
-        vec![rewrapped_share],
+        rewrapped_shares,
         stack.now(),
     )
     .await
@@ -349,8 +375,8 @@ async fn backup_scenario() {
         wrong_identity,
         journalist_signing_pair.clone(),
         backup_encryption_key_from_api.clone(),
-        vec![recovery_contact.clone()],
-        1, // k=1
+        recovery_contact_list.clone(),
+        SECRET_SHARING_K_VALUE.try_into().unwrap(),
         stack.now(),
     )
     .expect("Failed to create backup");
@@ -393,38 +419,47 @@ async fn backup_scenario() {
     );
 }
 
-async fn create_recovery_contact_vault_and_return_messaging_keys(
+/// Creates another journalist, with their own vault, to act as a recovery contact. Returns the
+/// contact and the messaging key pair that only that journalist holds.
+async fn create_recovery_contact(
     stack: &CoverDropStack,
+    index: usize,
 ) -> (
-    JournalistVault,
+    RecoveryContact,
     SignedEncryptionKeyPair<JournalistMessaging>,
 ) {
-    // generated_test_journalist is a recovery contact for generated_test_desk
+    // The journalist id is derived from the display name, e.g. generated_test_journalist_1
+    let display_name = format!("Generated Test Journalist {index}");
+    let journalist_id = display_name.to_lowercase().replace(' ', "_");
+
     generate_test_journalist(
         stack.api_client_cached(),
         stack.keys_path(),
         stack.temp_dir_path(),
         stack.now(),
-        None,
+        Some(display_name),
         None,
     )
     .await;
 
-    let vault_path = stack
-        .temp_dir_path()
-        .join("generated_test_journalist.vault");
+    let vault_path = stack.temp_dir_path().join(format!("{journalist_id}.vault"));
 
     let vault = JournalistVault::open(&vault_path, MAILBOX_PASSWORD, Stage::Development)
         .await
         .expect("Load journalist vault");
 
-    let journalist_id_keys = vault
+    let messaging_pair = vault
         .latest_msg_key_pair(stack.now())
         .await
         .unwrap()
         .unwrap();
 
-    (vault, journalist_id_keys)
+    let contact = RecoveryContact {
+        identity: vault.journalist_id().await.unwrap(),
+        latest_messaging_key: messaging_pair.public_key().clone(),
+    };
+
+    (contact, messaging_pair)
 }
 
 fn create_test_backup_msg_key_pair(

@@ -547,12 +547,12 @@ Have you verified the identity of each recovery contact out of band?",
                 "Each recovery contact should decrypt their share in Sentinel and \
                  return the recovered share (if any)",
                 &format!(
-                    "Once you have collected enough shares (k shares), complete the restore:\n\n\
+                    "Once you have collected enough shares (see the number required above), complete the restore:\n\n\
                            admin backup-complete-restore \\\n\
                            --in-progress-bundle-path {} \\\n\
                            --restore-to-vault-dir <VAULT_DIR> \\\n\
                            --keys-dir <KEYS_DIR> \\\n\
-                           --shares <SHARE_1> <SHARE_2> ...",
+                           --shares <SHARE_1> --shares <SHARE_2> ...",
                     in_progress_bundle_file.display()
                 ),
             ]);

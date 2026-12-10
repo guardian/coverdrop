@@ -205,6 +205,10 @@ pub async fn backup_initiate_restore_finalize(
         "Wrote restoration in-progress bundle to disk: {:?}",
         output_file
     );
+    println!(
+        "This backup requires {} recovery share(s) to restore.",
+        restoration_in_progress.threshold_k
+    );
 
     // Save the encrypted secret shares to disk
     let mut encrypted_shares_files = Vec::new();
@@ -283,9 +287,8 @@ pub async fn backup_complete_restore(
 
     debug!("Found {} recovery share(s)", shares.len());
 
-    let k = 1;
     let restored_encrypted_vault =
-        coverup_finish_restore_step(in_progress_bundle.clone(), shares, &backup_msg_key_pairs, k)
+        coverup_finish_restore_step(in_progress_bundle.clone(), shares, &backup_msg_key_pairs)
             .with_context(|| "Failed to complete restore step")?;
 
     // Save the restored encrypted vault to disk

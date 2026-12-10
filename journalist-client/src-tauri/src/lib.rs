@@ -36,7 +36,8 @@ use crate::commands::{
         update_journalist_status,
     },
     backup::{
-        get_backup_contacts, get_backup_history, set_backup_contacts, unwrap_backup_secret_share,
+        get_backup_contact_candidate_statuses, get_backup_contacts, get_backup_history,
+        set_backup_contacts, unwrap_backup_secret_share,
     },
     group_messaging::{
         create_group, get_group_with_messages, get_groups_and_messages, modify_group,
@@ -210,6 +211,7 @@ fn run_tauri(cli: Cli) {
             perform_backup,
             eject_backup_volume,
             get_backup_contacts,
+            get_backup_contact_candidate_statuses,
             get_backup_history,
             set_backup_contacts,
             unwrap_backup_secret_share,

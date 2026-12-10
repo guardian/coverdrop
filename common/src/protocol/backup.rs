@@ -15,9 +15,9 @@ use crate::crypto::{
 use crate::padded_byte_vector::SteppingPaddedByteVector;
 pub use crate::protocol::backup_data::WrappedSecretShare;
 use crate::protocol::backup_data::{
-    BackupData, BackupDataWithSignature, BackupEncryptedPaddedVault, BackupEncryptedSecretShare,
-    ContactShare, EncryptedSecretShare, EncryptedShareForRecipient, ReturnedShare,
-    VerifiedBackupData,
+    legacy_threshold_k, BackupData, BackupDataWithSignature, BackupEncryptedPaddedVault,
+    BackupEncryptedSecretShare, ContactShare, EncryptedSecretShare, EncryptedShareForRecipient,
+    ReturnedShare, VerifiedBackupData,
 };
 use crate::protocol::roles::{JournalistId, JournalistMessaging};
 use crate::Error;
@@ -136,6 +136,7 @@ pub fn sentinel_create_backup(
         journalist_identity,
         backup_encrypted_padded_vault,
         wrapped_encrypted_shares,
+        threshold_k: k,
         created_at: now,
     };
     let backup_data_with_signature = backup_data
@@ -215,6 +216,9 @@ pub struct BackupRestorationInProgress {
     #[serde(with = "BackupEncryptedPaddedVault")]
     backup_encrypted_padded_vault: BackupEncryptedPaddedVault,
     pub encrypted_shares: Vec<EncryptedSecretShareWithRecipient>,
+    /// The number of shares required to restore the backup, taken from the signed backup data.
+    #[serde(default = "legacy_threshold_k")]
+    pub threshold_k: ShareCount,
 }
 
 /// Runs on the backup admin's device to initiate the restoration of a Sentinel backup. It
@@ -284,6 +288,7 @@ pub fn coverup_initiate_restore_step(
         backup_created_at: backup_data.created_at,
         backup_encrypted_padded_vault: backup_data.backup_encrypted_padded_vault,
         encrypted_shares: unwrapped_encrypted_shares,
+        threshold_k: backup_data.threshold_k,
     };
     Ok(backup_state)
 }
@@ -352,8 +357,9 @@ pub fn coverup_finish_restore_step(
     backup_state: BackupRestorationInProgress,
     wrapped_shares: Vec<WrappedSecretShare>,
     backup_admin_encryption_key_pairs: &[SignedEncryptionKeyPair<BackupMsg>],
-    k: ShareCount,
 ) -> anyhow::Result<Vec<u8>> {
+    // The threshold was signed by the journalist as part of the backup data
+    let k = backup_state.threshold_k;
     if wrapped_shares.is_empty() {
         return Err(anyhow::anyhow!("No wrapped shares provided"));
     }
@@ -544,7 +550,6 @@ mod tests {
             backup_state,
             vec![wrapped_share],
             &[backup_admin_encryption_pair],
-            1, // k=1
         )
         .expect("Failed to finish restore");
 
@@ -896,7 +901,6 @@ mod tests {
             backup_state,
             vec![wrapped_share],
             &[backup_admin_encryption_pair],
-            1, // k=1
         );
 
         assert!(
@@ -963,7 +967,6 @@ mod tests {
             backup_state,
             vec![wrapped_share],
             &[backup_admin_encryption_pair],
-            1, // k=1
         );
 
         assert!(
@@ -1101,7 +1104,6 @@ mod tests {
             backup_state,
             vec![wrapped_share1, wrapped_share2],
             &[backup_admin_encryption_pair],
-            2, // k=2
         )
         .expect("Failed to finish restore");
 
@@ -1179,7 +1181,6 @@ mod tests {
             backup_state,
             vec![wrapped_share1],
             &[backup_admin_encryption_pair],
-            2, // k=2
         );
 
         assert!(
@@ -1338,7 +1339,6 @@ mod tests {
             backup_state,
             vec![unlabelled],
             &[backup_admin_encryption_pair],
-            1,
         );
         assert!(result.is_err());
 
