@@ -23,6 +23,14 @@ pub const BACKUP_PADDING_STEPS: usize = 1024 * 1024;
 
 pub type BackupEncryptedPaddedVault = SecretBox<SteppingPaddedByteVector<BACKUP_PADDING_STEPS>>;
 
+/// Versioned label that starts the associated data of the backup vault encryption.
+const JOURNALIST_VAULT_BACKUP_AAD_LABEL_PREFIX: &str = "journalist-vault-backup/v1/";
+
+/// The associated data that binds the encrypted backup vault to the journalist it belongs to.
+pub fn journalist_vault_backup_aad(journalist_identity: &JournalistIdentity) -> Vec<u8> {
+    format!("{JOURNALIST_VAULT_BACKUP_AAD_LABEL_PREFIX}{journalist_identity}").into_bytes()
+}
+
 /// Helper for (de)serializing the `BackupEncryptedPaddedVault` as a byte array. We use this
 /// instead of implementing (de)serialization directly on the `SecretBox` type, because we want to
 /// use a more compact byte array representation instead of the default JSON representation that we
@@ -725,8 +733,11 @@ mod tests {
         let mut vault_data = vec![0u8; 500 * 1024]; // 500 KiB of data
         rng.fill_bytes(&mut vault_data);
         let padded_vault = SteppingPaddedByteVector::new(vault_data)?;
-        let backup_encrypted_padded_vault =
-            SecretBox::encrypt(&SecretBoxKey::from([0u8; SECRET_BOX_KEY_LEN]), padded_vault)?;
+        let backup_encrypted_padded_vault = SecretBox::encrypt(
+            &SecretBoxKey::from([0u8; SECRET_BOX_KEY_LEN]),
+            &journalist_vault_backup_aad(&journalist_identity),
+            padded_vault,
+        )?;
         let backup_encrypted_share_1: BackupEncryptedSecretShare =
             AnonymousBox::from_vec_unchecked(vec![1, 2, 3]);
         let backup_encrypted_share_2: BackupEncryptedSecretShare =

@@ -25,6 +25,10 @@ use super::MAX_MAILBOX_MESSAGES;
 
 pub type FixedMessageBuffer = FixedBuffer<MailboxMessage, MAX_MAILBOX_MESSAGES>;
 
+/// Versioned associated data for the mailbox encryption. It separates mailbox ciphertexts from
+/// every other use of a `SecretBox`.
+const USER_MAILBOX_AAD: &[u8] = b"user-mailbox/v1";
+
 #[derive(Clone)]
 pub struct SecretMailboxData {
     pub user_key_pair: UserKeyPair,
@@ -45,7 +49,7 @@ impl SecretMailboxData {
         key: &SecretBoxKey,
     ) -> anyhow::Result<SecretMailboxData> {
         let ciphertext = SecretBox::<Vec<u8>>::from_vec_unchecked(encrypted_data);
-        let plaintext = SecretBox::decrypt(key, ciphertext)?;
+        let plaintext = SecretBox::decrypt(key, USER_MAILBOX_AAD, ciphertext)?;
 
         let mut cursor = Cursor::new(plaintext);
 
@@ -101,7 +105,7 @@ impl SecretMailboxData {
         )?;
 
         // Encrypt
-        let ciphertext = SecretBox::encrypt(key, buf.into_inner())?;
+        let ciphertext = SecretBox::encrypt(key, USER_MAILBOX_AAD, buf.into_inner())?;
 
         let before = writer.stream_position()?;
         writer.write_all(ciphertext.as_bytes())?;

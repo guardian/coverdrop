@@ -80,6 +80,11 @@ The encoded representation looks like the following and has an overhead of 36 By
 The tag comes before the ciphertext [[src]](https://datatracker.ietf.org/doc/html/rfc8439#section-2.8) and is
 indistinguishable from random bytes.
 
+`SecretBox` requires callers to pass additional authenticated data (AAD) to the encrypt and decrypt functions.
+The AAD is authenticated but neither encrypted nor stored in the box, so the same value must be supplied on decryption or decryption will fail.
+Each use of `SecretBox` should pick a distinct, versioned AAD (e.g. `user-mailbox/v1`) for domain
+separation, so that a ciphertext from one context can't be accepted in another.
+
 ### Implementations
 
 - [ ] Android

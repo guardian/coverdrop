@@ -15,9 +15,9 @@ use crate::crypto::{
 use crate::padded_byte_vector::SteppingPaddedByteVector;
 pub use crate::protocol::backup_data::WrappedSecretShare;
 use crate::protocol::backup_data::{
-    legacy_threshold_k, BackupData, BackupDataWithSignature, BackupEncryptedPaddedVault,
-    BackupEncryptedSecretShare, ContactShare, EncryptedSecretShare, EncryptedShareForRecipient,
-    ReturnedShare, VerifiedBackupData,
+    journalist_vault_backup_aad, legacy_threshold_k, BackupData, BackupDataWithSignature,
+    BackupEncryptedPaddedVault, BackupEncryptedSecretShare, ContactShare, EncryptedSecretShare,
+    EncryptedShareForRecipient, ReturnedShare, VerifiedBackupData,
 };
 use crate::protocol::roles::{JournalistId, JournalistMessaging};
 use crate::Error;
@@ -82,11 +82,13 @@ pub fn sentinel_create_backup(
     // Ephemeral symmetric key that encrypts the vault (and then gets split into shares)
     let sk = SecretSharingSecret::generate()?;
 
-    // Pad the vault to hide its precise size and encrypt under the ephemeral key `sk`
+    // Pad the vault to hide its precise size and encrypt under the ephemeral key `sk`. The owner
+    // is bound as associated data, so the vault cannot be restored under another identity.
     let padded_encrypted_vault = SteppingPaddedByteVector::new(encrypted_vault)
         .map_err(|e| anyhow::anyhow!("Failed to pad encrypted vault: {}", e))?;
+    let aad = &journalist_vault_backup_aad(&journalist_identity);
     let backup_encrypted_padded_vault =
-        SecretBox::encrypt(sk.as_bytes().into(), padded_encrypted_vault)
+        SecretBox::encrypt(sk.as_bytes().into(), aad, padded_encrypted_vault)
             .map_err(|e| anyhow::anyhow!("Failed to encrypt padded vault: {}", e))?;
 
     // Split the ephemeral key into shares based on k
@@ -402,12 +404,21 @@ pub fn coverup_finish_restore_step(
             .map_err(|e| anyhow::anyhow!("Failed to combine shares: {}", e))?
     };
 
-    // Decrypt the padded vault using the reconstructed key
+    // Decrypt the padded vault using the reconstructed key. The owner is part of the associated
+    // data, so this also fails if the vault was created for a different journalist or with a
+    // different backup format version.
+    let aad = journalist_vault_backup_aad(&backup_state.journalist_identity);
     let padded_encrypted_vault = SecretBox::decrypt(
         sk.as_bytes().into(),
+        &aad,
         backup_state.backup_encrypted_padded_vault,
     )
-    .map_err(|e| anyhow::anyhow!("Failed to decrypt padded vault: {}", e))?;
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to decrypt padded vault (wrong shares, a vault that belongs to a different journalist, or an unsupported backup format version): {}",
+            e
+        )
+    })?;
 
     // Remove the padding to retrieve the original encrypted vault
     let encrypted_vault = padded_encrypted_vault
@@ -502,13 +513,13 @@ mod tests {
         let (journalist_identity, journalist_signing_pair, _) =
             create_test_journalist("journalist1".to_string())?;
         let backup_admin_encryption_pair = create_test_backup_admin_encryption_key_pair();
-        let (_, _, recovery_contact_messaging_pair) =
+        let (recovery_contact_identity, _, recovery_contact_messaging_pair) =
             create_test_journalist("recovery_contact1".to_string())?;
         let encrypted_vault = create_test_vault_data();
 
         // Create recovery contact
         let recovery_contact = RecoveryContact {
-            identity: journalist_identity.clone(),
+            identity: recovery_contact_identity,
             latest_messaging_key: recovery_contact_messaging_pair.public_key().clone(),
         };
 
@@ -627,11 +638,11 @@ mod tests {
         let (journalist_identity, journalist_signing_pair, _) =
             create_test_journalist("journalist1".to_string())?;
         let backup_admin_encryption_pair = create_test_backup_admin_encryption_key_pair();
-        let (_, _, recovery_contact_messaging_pair) =
+        let (recovery_contact_identity, _, recovery_contact_messaging_pair) =
             create_test_journalist("recovery_contact1".to_string())?;
 
         let recovery_contact = RecoveryContact {
-            identity: journalist_identity.clone(),
+            identity: recovery_contact_identity,
             latest_messaging_key: recovery_contact_messaging_pair.public_key().clone(),
         };
         let signed_backup_data = sentinel_create_backup(
@@ -678,12 +689,12 @@ mod tests {
         let (journalist_identity, journalist_signing_pair, _) =
             create_test_journalist("journalist1".to_string())?;
         let backup_admin_encryption_pair = create_test_backup_admin_encryption_key_pair();
-        let (_, _, recovery_contact_messaging_pair) =
+        let (recovery_contact_identity, _, recovery_contact_messaging_pair) =
             create_test_journalist("recovery_contact1".to_string())?;
         let encrypted_vault = create_test_vault_data();
 
         let recovery_contact = RecoveryContact {
-            identity: journalist_identity.clone(),
+            identity: recovery_contact_identity,
             latest_messaging_key: recovery_contact_messaging_pair.public_key().clone(),
         };
 
@@ -736,12 +747,12 @@ mod tests {
             create_test_journalist("journalist1".to_string())?;
         let backup_admin_encryption_pair = create_test_backup_admin_encryption_key_pair();
         let different_backup_admin_pair = create_test_backup_admin_encryption_key_pair();
-        let (_, _, recovery_contact_messaging_pair) =
+        let (recovery_contact_identity, _, recovery_contact_messaging_pair) =
             create_test_journalist("recovery_contact1".to_string())?;
         let encrypted_vault = create_test_vault_data();
 
         let recovery_contact = RecoveryContact {
-            identity: journalist_identity.clone(),
+            identity: recovery_contact_identity,
             latest_messaging_key: recovery_contact_messaging_pair.public_key().clone(),
         };
 
@@ -780,12 +791,12 @@ mod tests {
         let (journalist_identity, journalist_signing_pair, _) =
             create_test_journalist("journalist1".to_string())?;
         let backup_admin_encryption_pair = create_test_backup_admin_encryption_key_pair();
-        let (_, _, recovery_contact_messaging_pair) =
+        let (recovery_contact_identity, _, recovery_contact_messaging_pair) =
             create_test_journalist("recovery_contact1".to_string())?;
         let encrypted_vault = create_test_vault_data();
 
         let recovery_contact = RecoveryContact {
-            identity: journalist_identity.clone(),
+            identity: recovery_contact_identity,
             latest_messaging_key: recovery_contact_messaging_pair.public_key().clone(),
         };
 
@@ -841,12 +852,12 @@ mod tests {
         let (journalist_identity, journalist_signing_pair, _) =
             create_test_journalist("journalist1".to_string())?;
         let backup_admin_encryption_pair = create_test_backup_admin_encryption_key_pair();
-        let (_, _, recovery_contact_messaging_pair) =
+        let (recovery_contact_identity, _, recovery_contact_messaging_pair) =
             create_test_journalist("recovery_contact1".to_string())?;
         let encrypted_vault = create_test_vault_data();
 
         let recovery_contact = RecoveryContact {
-            identity: journalist_identity.clone(),
+            identity: recovery_contact_identity,
             latest_messaging_key: recovery_contact_messaging_pair.public_key().clone(),
         };
 
@@ -917,12 +928,12 @@ mod tests {
         let (journalist_identity, journalist_signing_pair, _) =
             create_test_journalist("journalist1".to_string())?;
         let backup_admin_encryption_pair = create_test_backup_admin_encryption_key_pair();
-        let (_, _, recovery_contact_messaging_pair) =
+        let (recovery_contact_identity, _, recovery_contact_messaging_pair) =
             create_test_journalist("recovery_contact1".to_string())?;
         let encrypted_vault = create_test_vault_data();
 
         let recovery_contact = RecoveryContact {
-            identity: journalist_identity.clone(),
+            identity: recovery_contact_identity,
             latest_messaging_key: recovery_contact_messaging_pair.public_key().clone(),
         };
 
@@ -977,6 +988,70 @@ mod tests {
         Ok(())
     }
 
+    /// An attacker puts another journalist's vault and shares into a `BackupData` under their own
+    /// identity and signs it with their own key. Every check up to the vault decryption passes,
+    /// but the vault is bound to its owner, so the restore must fail.
+    #[test]
+    fn test_spliced_backup_of_other_journalist_cannot_be_restored() -> anyhow::Result<()> {
+        let (alice_identity, alice_signing_pair, _) = create_test_journalist("alice".to_string())?;
+        let (mallory_identity, mallory_signing_pair, _) =
+            create_test_journalist("mallory".to_string())?;
+        let backup_admin_encryption_pair = create_test_backup_admin_encryption_key_pair();
+        let (recovery_contact_identity, _, recovery_contact_messaging_pair) =
+            create_test_journalist("recovery_contact1".to_string())?;
+
+        let recovery_contact = RecoveryContact {
+            identity: recovery_contact_identity,
+            latest_messaging_key: recovery_contact_messaging_pair.public_key().clone(),
+        };
+
+        let alice_backup = sentinel_create_backup(
+            create_test_vault_data(),
+            alice_identity,
+            alice_signing_pair,
+            backup_admin_encryption_pair.public_key().clone(),
+            vec![recovery_contact],
+            1,
+            now(),
+        )?;
+
+        let mut spliced_backup_data = alice_backup.backup_data()?;
+        spliced_backup_data.journalist_identity = mallory_identity.clone();
+        let spliced_backup = spliced_backup_data
+            .to_backup_data_with_signature(&mallory_signing_pair)?
+            .to_verified(mallory_signing_pair.public_key(), now())?;
+
+        // The envelope is valid for Mallory, so the initiation succeeds
+        let backup_state = coverup_initiate_restore_step(
+            mallory_identity,
+            spliced_backup.to_unverified()?,
+            mallory_signing_pair.public_key(),
+            std::slice::from_ref(&backup_admin_encryption_pair),
+            now(),
+        )?;
+
+        let wrapped_share = sentinel_restore_try_unwrap_and_wrap_share_step(
+            backup_state.encrypted_shares[0].1.clone(),
+            vec![recovery_contact_messaging_pair],
+            backup_admin_encryption_pair.public_key().clone(),
+        )?
+        .expect("No share could be unwrapped");
+
+        let result = coverup_finish_restore_step(
+            backup_state,
+            vec![wrapped_share],
+            std::slice::from_ref(&backup_admin_encryption_pair),
+        );
+
+        let error = result.expect_err("Restoring a spliced backup must fail");
+        assert!(
+            error.to_string().contains("Failed to decrypt padded vault"),
+            "Unexpected error: {error}"
+        );
+
+        Ok(())
+    }
+
     #[test]
     fn test_journalist_identity_verification() -> anyhow::Result<()> {
         // Create test data
@@ -985,12 +1060,12 @@ mod tests {
         let different_identity =
             create_test_journalist_identity("different-journalist".to_string())?;
         let backup_admin_encryption_pair = create_test_backup_admin_encryption_key_pair();
-        let (_, _, recovery_contact_messaging_pair) =
+        let (recovery_contact_identity, _, recovery_contact_messaging_pair) =
             create_test_journalist("recovery_contact1".to_string())?;
         let encrypted_vault = create_test_vault_data();
 
         let recovery_contact = RecoveryContact {
-            identity: journalist_identity.clone(),
+            identity: recovery_contact_identity,
             latest_messaging_key: recovery_contact_messaging_pair.public_key().clone(),
         };
 
@@ -1302,7 +1377,8 @@ mod tests {
         let (journalist_identity, journalist_signing_pair, _) =
             create_test_journalist("journalist1".to_string())?;
         let backup_admin_encryption_pair = create_test_backup_admin_encryption_key_pair();
-        let (_, _, contact_messaging_pair) = create_test_journalist("contact1".to_string())?;
+        let (contact_identity, _, contact_messaging_pair) =
+            create_test_journalist("contact1".to_string())?;
 
         let verified_backup_data = sentinel_create_backup(
             create_test_vault_data(),
@@ -1310,7 +1386,7 @@ mod tests {
             journalist_signing_pair.clone(),
             backup_admin_encryption_pair.public_key().clone(),
             vec![RecoveryContact {
-                identity: journalist_identity.clone(),
+                identity: contact_identity,
                 latest_messaging_key: contact_messaging_pair.public_key().clone(),
             }],
             1,
