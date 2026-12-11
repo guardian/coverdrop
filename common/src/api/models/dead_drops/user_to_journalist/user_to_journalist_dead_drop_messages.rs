@@ -1,3 +1,5 @@
+use rand::{seq::SliceRandom, thread_rng};
+
 use crate::{
     api::models::messages::covernode_to_journalist_message::EncryptedCoverNodeToJournalistMessage,
     protocol::constants::COVERNODE_TO_JOURNALIST_ENCRYPTED_MESSAGE_LEN,
@@ -32,5 +34,12 @@ impl UserToJournalistDeadDropMessages {
         }
 
         SerializedUserToJournalistDeadDropMessages::from_vec_unchecked(buf)
+    }
+
+    /// Shuffles the messages so that their position does not reveal the order in which
+    /// the CoverNode received them.
+    pub fn shuffle(&mut self) {
+        let mut rng = thread_rng();
+        self.messages.shuffle(&mut rng);
     }
 }

@@ -54,7 +54,9 @@ impl ToUserPublishingService {
                 panic!("No CoverNode identity key available, cannot continue!");
             };
 
-            let dead_drop = inbound.dead_drop_content;
+            let mut dead_drop = inbound.dead_drop_content;
+            dead_drop.shuffle();
+
             let serialized_dead_drop = dead_drop.serialize();
 
             let created_at = time::now();

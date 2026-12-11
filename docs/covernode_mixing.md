@@ -19,7 +19,8 @@ The CoverNode release a new dead-drop when one of the following conditions is fu
 For each release up to $output_{size}$ many real messages are added from the $queue$ to the output $buffer$.
 If the buffer is smaller than $output_{size}$, then additional cover messages are added so that it always has the same size.
 The $buffer$ is shuffled and then transformed into a signed dead-drop.
-
+Shuffling is required because otherwise the position of a message in the dead-drop reveals when the CoverNode received it.
+An attacker holding a journalist messaging key could fill a dead-drop with their own messages and use the positions of the messages they cannot decrypt to narrow down when real messages for other journalists arrived.
 
 [^1]: The unlinkability property is described here: https://dud.inf.tu-dresden.de/literatur/Anon_Terminology_v0.28.pdf
 [^2]: See the following paper for an overview of mix types and potential attacks: https://apps.dtic.mil/sti/pdfs/ADA465475.pdf
